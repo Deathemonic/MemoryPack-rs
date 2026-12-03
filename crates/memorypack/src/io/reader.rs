@@ -92,15 +92,13 @@ impl<'a> MemoryPackReader<'a> {
     pub fn read_bytes(&mut self, length: usize) -> Result<&'a [u8], MemoryPackError> {
         let position = self.position;
 
-        let end = position
-            .checked_add(length)
-            .ok_or(MemoryPackError::UnexpectedEndOfBuffer)?;
-
-        if end > self.data.len() {
+        let Some(end) = position.checked_add(length) else {
             return Err(MemoryPackError::UnexpectedEndOfBuffer);
-        }
+        };
 
-        let slice = &self.data[position..end];
+        let Some(slice) = self.data.get(position..end) else {
+            return Err(MemoryPackError::UnexpectedEndOfBuffer);
+        };
 
         self.position = end;
 
@@ -242,16 +240,19 @@ impl<'a> MemoryPackReader<'a> {
 
     #[inline]
     fn read_utf8_str(&mut self, byte_count: usize) -> Result<&'a str, MemoryPackError> {
-        let expected = self.read_i32()?;
-        let slice = self.read_bytes(byte_count)?;
-        let value = basic::from_utf8(slice).map_err(|_| MemoryPackError::InvalidUtf8)?;
-        let actual = value.encode_utf16().count();
+        let header_size = size_of::<i32>();
+        let slice = if let Ok(record) = self.read_bytes(header_size + byte_count) {
+            &record[header_size..]
+        } else {
+            self.read_i32()?;
+            self.read_bytes(byte_count)?
+        };
 
-        if expected < -1 || (expected >= 0 && expected as usize != actual) {
-            return Err(MemoryPackError::InvalidStringCharacterCount { expected, actual });
+        if slice.is_ascii() {
+            return Ok(unsafe { str::from_utf8_unchecked(slice) });
         }
 
-        Ok(value)
+        basic::from_utf8(slice).map_err(|_| MemoryPackError::InvalidUtf8)
     }
 
     #[cold]
@@ -261,15 +262,21 @@ impl<'a> MemoryPackReader<'a> {
             .checked_mul(size_of::<u16>())
             .ok_or(MemoryPackError::UnexpectedEndOfBuffer)?;
         let bytes = self.read_bytes(byte_count)?;
-        let units = bytes
-            .as_chunks::<{ size_of::<u16>() }>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes);
+        let (units, _) = bytes.as_chunks::<{ size_of::<u16>() }>();
 
-        char::decode_utf16(units).try_fold(
-            String::with_capacity(character_count),
+        if units
+            .iter()
+            .all(|&[lo, hi]| hi == 0 && lo.is_ascii())
+        {
+            let value = units.iter().map(|unit| unit[0]).collect();
+            return Ok(unsafe { String::from_utf8_unchecked(value) });
+        }
+
+        let capacity = character_count
+            .saturating_mul(3)
+            .min(isize::MAX as usize);
+        char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)).try_fold(
+            String::with_capacity(capacity),
             |mut value, character| {
                 value.push(character.map_err(|_| MemoryPackError::InvalidUtf8)?);
 
