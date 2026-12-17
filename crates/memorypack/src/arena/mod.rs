@@ -10,3 +10,5 @@ mod bumpalo;
 
 pub use allocation::MemoryPackArena;
 pub use deserialization::MemoryPackDeserializeIn;
+#[doc(hidden)]
+pub use deserialization::deserialize_in_slice_cold;

@@ -61,14 +61,12 @@ impl<T: MemoryPackCircular + 'static> MemoryPackSerialize for MemoryPackGraph<T>
         let state = writer
             .optional_state
             .get_or_insert_with(MemoryPackWriterOptionalState::new);
-        let previous = state
-            .graph
-            .replace(Box::new(WriterGraphContext::new(Rc::clone(&self.arena))));
+        let previous = state.replace_graph(Some(Box::new(WriterGraphContext::new(Rc::clone(&self.arena)))));
         let result = self.root.serialize(writer);
         let state = writer
             .optional_state
             .get_or_insert_with(MemoryPackWriterOptionalState::new);
-        state.graph = previous;
+        state.set_graph(previous);
 
         result
     }
@@ -79,18 +77,16 @@ impl<'de, T: MemoryPackCircular + 'static> MemoryPackDeserialize<'de> for Memory
         let previous = reader
             .optional_state
             .get_or_insert_with(MemoryPackReaderOptionalState::new)
-            .graph
-            .replace(Box::new(GraphArena::new()));
+            .replace_graph(Some(Box::new(GraphArena::new())));
         let result = MemoryPackReference::<T>::deserialize(reader);
         let arena = reader
             .optional_state
             .get_or_insert_with(MemoryPackReaderOptionalState::new)
-            .graph
-            .take();
+            .take_graph();
         reader
             .optional_state
             .get_or_insert_with(MemoryPackReaderOptionalState::new)
-            .graph = previous;
+            .set_graph(previous);
         let root = result?;
         let arena = arena.ok_or(MemoryPackError::ObjectReferenceNotFound(root.key.error_id()))?;
 

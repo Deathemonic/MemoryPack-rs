@@ -16,7 +16,7 @@ impl<
     T: MemoryPackDeserializeIn<'arena, Arena>
 > MemoryPackDeserializeIn<'arena, Arena> for &'value [T]
 {
-    #[inline]
+    #[inline(always)]
     fn deserialize_in(
         reader: &mut MemoryPackReader<'_>,
         arena: &'arena Arena
@@ -24,10 +24,10 @@ impl<
         validate_arena_value::<T>()?;
         let length = read_collection_length(reader)?;
 
-        arena.try_allocate_slice(length, (0..length).map(|_| T::deserialize_in(reader, arena)))
+        T::deserialize_slice_in(reader, arena, length)
     }
 
-    #[inline]
+    #[inline(always)]
     fn deserialize_nullable_in(
         reader: &mut MemoryPackReader<'_>,
         arena: &'arena Arena
@@ -43,7 +43,7 @@ impl<
     T: MemoryPackDeserializeIn<'arena, Arena>
 > MemoryPackDeserializeIn<'arena, Arena> for &'value T
 {
-    #[inline]
+    #[inline(always)]
     fn deserialize_in(
         reader: &mut MemoryPackReader<'_>,
         arena: &'arena Arena
@@ -54,7 +54,7 @@ impl<
         Ok(arena.allocate(value))
     }
 
-    #[inline]
+    #[inline(always)]
     fn deserialize_nullable_in(
         reader: &mut MemoryPackReader<'_>,
         arena: &'arena Arena
@@ -69,22 +69,16 @@ impl<
 impl<'arena, Arena: MemoryPackArena + ?Sized, T: MemoryPackDeserializeIn<'arena, Arena>>
     MemoryPackDeserializeIn<'arena, Arena> for Vec<T>
 {
-    #[inline]
+    #[inline(always)]
     fn deserialize_in(
         reader: &mut MemoryPackReader<'_>,
         arena: &'arena Arena
     ) -> Result<Self, MemoryPackError> {
         let length = read_collection_length(reader)?;
-        let mut values = Self::with_capacity(length);
-
-        for _ in 0..length {
-            values.push(T::deserialize_in(reader, arena)?);
-        }
-
-        Ok(values)
+        T::deserialize_vec_in(reader, arena, length)
     }
 
-    #[inline]
+    #[inline(always)]
     fn deserialize_nullable_in(
         reader: &mut MemoryPackReader<'_>,
         arena: &'arena Arena
@@ -115,16 +109,18 @@ macro_rules! deserialize_pointer_in {
 
 deserialize_pointer_in!(Box, Rc, Arc);
 
+#[inline(always)]
 pub fn read_collection_length(reader: &mut MemoryPackReader<'_>) -> Result<usize, MemoryPackError> {
     let length = reader.read_i32()?;
 
     match length {
         NULL_COLLECTION_LENGTH | EMPTY_COLLECTION_LENGTH => Ok(0),
-        length if length < 0 => Err(MemoryPackError::InvalidLength(length)),
+        length if length < 0 => Err(MemoryPackError::invalid_length(length)),
         length => Ok(length as usize)
     }
 }
 
+#[inline(always)]
 const fn validate_arena_value<T>() -> Result<(), MemoryPackError> {
     if needs_drop::<T>() {
         return Err(MemoryPackError::ArenaValueRequiresDrop);

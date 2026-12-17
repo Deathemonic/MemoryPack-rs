@@ -101,3 +101,35 @@ pub enum MemoryPackError {
     #[error("UTF-16 strings are not supported for zero-copy deserialization")]
     Utf16NotSupportedForZeroCopy
 }
+
+impl MemoryPackError {
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub const fn member_count(name: &'static str, expected: u8, actual: u8) -> Self {
+        Self::InvalidObjectMemberCount {
+            name,
+            expected,
+            actual
+        }
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub const fn invalid_length(length: i32) -> Self { Self::InvalidLength(length) }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub const fn unknown_union_tag(tag: u16, name: &'static str) -> Self {
+        Self::UnknownUnionTag { tag, name }
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub const fn invalid_enum_discriminant(value: i32, name: &'static str) -> Self {
+        Self::InvalidEnumDiscriminant { value, name }
+    }
+}

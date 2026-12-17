@@ -1,3 +1,6 @@
+use std::{ptr, slice};
+
+use crate::reader::err_invalid_bool;
 use crate::{
     MemoryPackDeserialize,
     MemoryPackError,
@@ -11,6 +14,7 @@ pub trait MemoryPackFixedSize: Sized {
     const ALIGNMENT: usize;
     const NULLABLE_SIZE: usize = (Self::ALIGNMENT + Self::SIZE).next_multiple_of(Self::ALIGNMENT);
 
+    #[inline]
     fn serialize_nullable_value(
         value: Option<&Self>,
         writer: &mut MemoryPackWriter
@@ -18,45 +22,70 @@ pub trait MemoryPackFixedSize: Sized {
     where
         Self: MemoryPackSerialize
     {
-        writer.write_u8(u8::from(value.is_some()))?;
-
-        for _ in 1..Self::ALIGNMENT {
-            writer.write_u8(0)?;
+        if Self::FIXED_SIZE.is_some() {
+            let dst = writer.reserve_uninit(Self::NULLABLE_SIZE);
+            // SAFETY: `Self::NULLABLE_SIZE` bytes reserved at `dst`.
+            unsafe {
+                ptr::write_bytes(dst, 0, Self::NULLABLE_SIZE);
+                if let Some(inner) = value {
+                    *dst = 1;
+                    inner.write_fixed_unchecked(dst.add(Self::ALIGNMENT));
+                }
+                writer.advance_len(Self::NULLABLE_SIZE);
+            }
+            return Ok(());
         }
 
-        if let Some(value) = value {
-            value.serialize(writer)?;
+        let dst = writer.reserve_uninit(Self::NULLABLE_SIZE);
+        // SAFETY: `Self::NULLABLE_SIZE` bytes reserved at `dst`.
+        unsafe {
+            ptr::write_bytes(dst, 0, Self::NULLABLE_SIZE);
+            *dst = u8::from(value.is_some());
+            writer.advance_len(Self::ALIGNMENT);
+        }
+
+        if let Some(inner) = value {
+            inner.serialize(writer)?;
         } else {
-            writer.buffer.resize(writer.len() + Self::SIZE, 0);
+            // SAFETY: `Self::SIZE` bytes already zeroed and reserved.
+            unsafe { writer.advance_len(Self::SIZE); }
         }
 
-        for _ in Self::ALIGNMENT + Self::SIZE..Self::NULLABLE_SIZE {
-            writer.write_u8(0)?;
+        let trailing = Self::NULLABLE_SIZE - Self::ALIGNMENT - Self::SIZE;
+        if trailing > 0 {
+            // SAFETY: trailing bytes already zeroed and reserved.
+            unsafe { writer.advance_len(trailing); }
         }
 
         Ok(())
     }
 
+    #[inline]
     fn deserialize_nullable_value<'de>(
         reader: &mut MemoryPackReader<'de>
     ) -> Result<Option<Self>, MemoryPackError>
     where
         Self: MemoryPackDeserialize<'de>
     {
-        let has_value = reader.read_bool()?;
-        reader.skip(Self::ALIGNMENT - 1)?;
+        let src = reader.read_ptr(Self::NULLABLE_SIZE)?;
+        // SAFETY: `Self::NULLABLE_SIZE` bytes readable at `src`.
+        let flag = unsafe { *src };
 
-        let value = if has_value {
-            Some(Self::deserialize(reader)?)
-        } else {
-            reader.skip(Self::SIZE)?;
-
-            None
-        };
-
-        reader.skip(Self::NULLABLE_SIZE - Self::ALIGNMENT - Self::SIZE)?;
-
-        Ok(value)
+        match flag {
+            0 => Ok(None),
+            1 => {
+                if Self::FIXED_SIZE.is_some() {
+                    // SAFETY: `Self::ALIGNMENT + Self::SIZE <= Self::NULLABLE_SIZE`.
+                    return unsafe { Self::read_fixed_unchecked(src.add(Self::ALIGNMENT)) }
+                        .map(Some);
+                }
+                // SAFETY: `Self::ALIGNMENT + Self::SIZE <= Self::NULLABLE_SIZE`.
+                let bytes = unsafe { slice::from_raw_parts(src.add(Self::ALIGNMENT), Self::SIZE) };
+                let mut sub = MemoryPackReader::new(bytes);
+                Self::deserialize(&mut sub).map(Some)
+            }
+            value => Err(err_invalid_bool(value))
+        }
     }
 }
 

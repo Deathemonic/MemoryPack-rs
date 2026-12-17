@@ -16,4 +16,31 @@ pub trait MemoryPackArena {
         capacity: usize,
         elements: impl IntoIterator<Item = Result<T, MemoryPackError>>
     ) -> Result<&'arena [T], MemoryPackError>;
+
+    /// # Safety
+    ///
+    /// Callers must ensure `bytes.len() == count * size_of::<T>()` and that `T` has no padding
+    /// and accepts the bit pattern of every element in `bytes`.
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn try_allocate_slice_from_bytes<'arena, T: Copy + 'arena>(
+        &'arena self,
+        count: usize,
+        bytes: &[u8]
+    ) -> Result<&'arena [T], MemoryPackError> {
+        let elem_size = size_of::<T>();
+        self.try_allocate_slice(
+            count,
+            (0..count).map(|index| {
+                // SAFETY: caller guarantees `bytes` contains `count` initialized `T` values.
+                Ok(unsafe {
+                    bytes
+                        .as_ptr()
+                        .add(index * elem_size)
+                        .cast::<T>()
+                        .read_unaligned()
+                })
+            })
+        )
+    }
 }

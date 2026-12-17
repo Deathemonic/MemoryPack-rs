@@ -11,11 +11,15 @@ use crate::generation::circular::{
     generate_graph_impl
 };
 use crate::generation::enums::{
+    generate_enum_deserialize_items,
     generate_enum_deserialize_safe,
     generate_enum_serialize,
+    generate_enum_serialize_items,
     generate_flags_impls,
     generate_transparent_deserialize,
-    generate_transparent_serialize
+    generate_transparent_deserialize_items,
+    generate_transparent_serialize,
+    generate_transparent_serialize_items
 };
 use crate::generation::helpers::{
     DeserializationMode,
@@ -24,14 +28,29 @@ use crate::generation::helpers::{
     has_explicit_discriminants,
     has_repr_c,
     is_single_field_i32,
+    prepare_arena_type,
+    prepare_input_lifetime,
     prepare_serialization_generics,
     should_skip_field
 };
-use crate::generation::regular::{generate_deserialize, generate_serialize};
-use crate::generation::unions::{generate_union_deserialize, generate_union_serialize};
+use crate::generation::regular::{
+    generate_arena_deserialize_items,
+    generate_deserialize,
+    generate_deserialize_items,
+    generate_serialize,
+    generate_serialize_items
+};
+use crate::generation::unions::{
+    generate_union_deserialize,
+    generate_union_deserialize_items,
+    generate_union_serialize,
+    generate_union_serialize_items
+};
 use crate::generation::version_tolerant::{
     generate_version_tolerant_deserialize,
-    generate_version_tolerant_serialize
+    generate_version_tolerant_deserialize_items,
+    generate_version_tolerant_serialize,
+    generate_version_tolerant_serialize_items
 };
 use crate::generation::{fixed_size, unmanaged};
 
@@ -54,18 +73,22 @@ pub fn derive_memorypack(input: TokenStream) -> TokenStream {
     let (serialization_impl_generics, _, serialization_where_clause) =
         serialization_generics.split_for_impl();
 
-    let (serialize_impl, deserialize_body) = match generate_impls(&input, &attrs) {
-        Ok(impls) => impls,
-        Err(error) => return error.to_compile_error().into()
-    };
+    let des_lifetime = prepare_input_lifetime(&input.generics, DeserializationMode::Input.lifetime_name());
+    let (serialize_impl, serialize_extra, deserialize_body, deserialize_extra) =
+        match generate_impls(&input, &attrs, &des_lifetime) {
+            Ok(impls) => impls,
+            Err(error) => return error.to_compile_error().into()
+        };
     let is_value_type = is_value_type(&input, &attrs);
     let deserialize_impl = generate_deserialization_impl(
         &input,
         DeserializationMode::Input,
         &deserialize_body,
+        &deserialize_extra,
         is_value_type
     );
-    let arena_impl = generate_arena_impl(&input, &attrs);
+    let arena_lifetime = prepare_input_lifetime(&input.generics, DeserializationMode::Arena.lifetime_name());
+    let arena_impl = generate_arena_impl(&input, &attrs, &arena_lifetime);
     let fixed_size_impl = is_value_type.then(|| fixed_size::generate_impl(&input));
     let nullable_serialize = is_value_type.then(fixed_size::generate_nullable_serialize);
 
@@ -91,6 +114,7 @@ pub fn derive_memorypack(input: TokenStream) -> TokenStream {
     };
 
     quote! {
+        #[automatically_derived]
         impl #serialization_impl_generics memorypack::MemoryPackSerialize for #name #ty_generics #serialization_where_clause {
             #[inline]
             fn serialize(&self, writer: &mut memorypack::MemoryPackWriter) -> Result<(), memorypack::MemoryPackError> {
@@ -105,6 +129,8 @@ pub fn derive_memorypack(input: TokenStream) -> TokenStream {
             }
 
             #nullable_serialize
+
+            #serialize_extra
         }
 
         #deserialize_impl
@@ -118,16 +144,19 @@ pub fn derive_memorypack(input: TokenStream) -> TokenStream {
 
 fn generate_arena_impl(
     input: &DeriveInput,
-    attributes: &AttributeFlags
+    attributes: &AttributeFlags,
+    arena_lifetime: &syn::Lifetime
 ) -> proc_macro2::TokenStream {
     if !attributes.is_arena {
         return quote! {};
     }
 
     let mode = DeserializationMode::Arena;
-    let body = generate_deserialize(&input.data, mode);
+    let arena_type = prepare_arena_type(&input.generics);
+    let body = generate_deserialize(&input.data, mode, arena_lifetime, Some(&arena_type));
+    let extra = generate_arena_deserialize_items(&input.data, arena_lifetime, &arena_type);
 
-    generate_deserialization_impl(input, mode, &body, false)
+    generate_deserialization_impl(input, mode, &body, &extra, false)
 }
 
 fn is_value_type(input: &DeriveInput, attributes: &AttributeFlags) -> bool {
@@ -142,8 +171,14 @@ fn is_value_type(input: &DeriveInput, attributes: &AttributeFlags) -> bool {
 
 fn generate_impls(
     input: &DeriveInput,
-    attrs: &AttributeFlags
-) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+    attrs: &AttributeFlags,
+    des_lifetime: &syn::Lifetime
+) -> syn::Result<(
+    proc_macro2::TokenStream,
+    proc_macro2::TokenStream,
+    proc_macro2::TokenStream,
+    proc_macro2::TokenStream
+)> {
     let name = &input.ident;
 
     if let Data::Struct(data) = &input.data
@@ -162,26 +197,42 @@ fn generate_impls(
     }
 
     let impls = match &input.data {
-        Data::Struct(data_struct) if has_repr_c(&input.attrs) => {
-            (unmanaged::serialize(data_struct), unmanaged::deserialize(data_struct))
-        }
-        Data::Struct(data_struct) if attrs.is_transparent && is_single_field_i32(data_struct) => {
-            (generate_transparent_serialize(), generate_transparent_deserialize())
-        }
-        Data::Struct(_) if attrs.is_circular => {
-            (generate_circular_serialize(&input.data), generate_circular_deserialize(&input.data))
-        }
+        Data::Struct(data_struct) if has_repr_c(&input.attrs) => (
+            unmanaged::serialize(data_struct),
+            unmanaged::serialize_items(data_struct),
+            unmanaged::deserialize(data_struct, des_lifetime),
+            unmanaged::deserialize_items(data_struct, des_lifetime)
+        ),
+        Data::Struct(data_struct) if attrs.is_transparent && is_single_field_i32(data_struct) => (
+            generate_transparent_serialize(),
+            generate_transparent_serialize_items(),
+            generate_transparent_deserialize(),
+            generate_transparent_deserialize_items()
+        ),
+        Data::Struct(_) if attrs.is_circular => (
+            generate_circular_serialize(&input.data),
+            quote! {},
+            generate_circular_deserialize(&input.data),
+            quote! { const MIN_WIRE_SIZE: usize = 1; }
+        ),
         Data::Struct(_) if attrs.is_version_tolerant => (
             generate_version_tolerant_serialize(&input.data),
-            generate_version_tolerant_deserialize(&input.data)
+            generate_version_tolerant_serialize_items(&input.data),
+            generate_version_tolerant_deserialize(&input.data),
+            generate_version_tolerant_deserialize_items(&input.data, des_lifetime)
         ),
         Data::Struct(_) => (
             generate_serialize(&input.data),
-            generate_deserialize(&input.data, DeserializationMode::Input)
+            generate_serialize_items(&input.data),
+            generate_deserialize(&input.data, DeserializationMode::Input, des_lifetime, None),
+            generate_deserialize_items(&input.data, des_lifetime)
         ),
-        Data::Enum(data_enum) if attrs.is_union => {
-            (generate_union_serialize(data_enum), generate_union_deserialize(name, data_enum))
-        }
+        Data::Enum(data_enum) if attrs.is_union => (
+            generate_union_serialize(data_enum),
+            generate_union_serialize_items(data_enum),
+            generate_union_deserialize(name, data_enum),
+            generate_union_deserialize_items(name, data_enum, des_lifetime)
+        ),
         Data::Enum(data_enum) => {
             let has_explicit = has_explicit_discriminants(data_enum);
 
@@ -192,9 +243,12 @@ fn generate_impls(
                 ));
             }
 
-            let deserialize = generate_enum_deserialize_safe(data_enum);
-
-            (generate_enum_serialize(), deserialize)
+            (
+                generate_enum_serialize(),
+                generate_enum_serialize_items(),
+                generate_enum_deserialize_safe(name, data_enum),
+                generate_enum_deserialize_items(name, data_enum)
+            )
         }
         Data::Union(_) => {
             return Err(syn::Error::new_spanned(

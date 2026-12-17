@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use memorypack::{
+    MemoryPackDeserialize,
     MemoryPackError,
     MemoryPackReader,
     MemoryPackSerializer,
@@ -17,6 +18,20 @@ fn utf8_wire(bytes: &[u8]) -> Vec<u8> {
     wire.extend_from_slice(bytes);
 
     wire
+}
+
+#[test]
+fn nullable_strings_distinguish_null_empty_and_utf8() -> Result<(), MemoryPackError> {
+    let mut wire = (-1_i32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&0_i32.to_le_bytes());
+    wire.extend(utf8_wire("東京".as_bytes()));
+    let mut owned = MemoryPackReader::new(&wire);
+    let mut borrowed = MemoryPackReader::new(&wire);
+    for expected in [None, Some(""), Some("東京")] {
+        assert_eq!(Option::<String>::deserialize(&mut owned)?.as_deref(), expected);
+        assert_eq!(Option::<&str>::deserialize(&mut borrowed)?, expected);
+    }
+    Ok(())
 }
 
 fn utf16_wire(units: &[u16]) -> Vec<u8> {

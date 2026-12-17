@@ -49,7 +49,9 @@ pub use traits::{
 };
 pub use writer::MemoryPackWriter;
 
-use crate::io::{reader, writer};
+#[doc(hidden)]
+pub use crate::io::reader;
+use crate::io::writer;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]

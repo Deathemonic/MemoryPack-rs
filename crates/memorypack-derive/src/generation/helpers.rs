@@ -15,6 +15,8 @@ use syn::{
 };
 
 use crate::generation::attributes::{AttributeFlags, FieldAttributes};
+use crate::generation::unions::union_tags;
+use crate::generation::version_tolerant::generate_size_hint as generate_vt_size_hint;
 
 #[derive(Clone, Copy)]
 pub enum DeserializationMode {
@@ -173,27 +175,28 @@ pub fn generate_size_hint(
         return quote! { 0 };
     }
 
+    if is_version_tolerant {
+        return generate_vt_size_hint(data);
+    }
+
     match data {
         syn::Data::Struct(data_struct) => {
             let header_size = 1_usize;
 
             match &data_struct.fields {
                 syn::Fields::Named(fields) => {
-                    let fields: Vec<_> = fields
+                    let hints: Vec<_> = fields
                         .named
                         .iter()
                         .filter(|field| !should_skip_field(field))
                         .map(|field| {
                             let name = &field.ident;
-
                             generate_field_size_hint(field, &quote! { &self.#name })
                         })
                         .collect();
-                    let length_table_size = if is_version_tolerant { fields.len() } else { 0 };
 
                     quote! {
-                        #header_size + #length_table_size
-                            #( + #fields )*
+                        #header_size #( + #hints )*
                     }
                 }
                 syn::Fields::Unnamed(fields) => {
@@ -203,27 +206,28 @@ pub fn generate_size_hint(
                         .enumerate()
                         .map(|(index, field)| {
                             let index = syn::Index::from(index);
-
                             generate_field_size_hint(field, &quote! { &self.#index })
                         })
                         .collect();
-                    let length_table_size = if is_version_tolerant { hints.len() } else { 0 };
 
                     quote! {
-                        #header_size + #length_table_size
-                            #( + #hints )*
+                        #header_size #( + #hints )*
                     }
                 }
                 syn::Fields::Unit => quote! { #header_size }
             }
         }
         syn::Data::Enum(data_enum) if is_union => {
-            let variants = data_enum.variants.iter().map(|variant| {
+            let Ok(tags) = union_tags(data_enum) else {
+                return quote! { 0 };
+            };
+            let variants = data_enum.variants.iter().zip(tags).map(|(variant, tag)| {
                 let variant_name = &variant.ident;
+                let tag_len = if tag < 250 { 1_usize } else { 3_usize };
 
                 quote! {
                     Self::#variant_name(inner) => {
-                        1 + memorypack::MemoryPackSerialize::serialized_size_hint(inner)
+                        #tag_len + memorypack::MemoryPackSerialize::serialized_size_hint(inner)
                     }
                 }
             });
@@ -303,6 +307,7 @@ pub fn generate_deserialization_impl(
     input: &DeriveInput,
     mode: DeserializationMode,
     body: &TokenStream,
+    extra_items: &TokenStream,
     is_value_type: bool
 ) -> TokenStream {
     let name = &input.ident;
@@ -312,22 +317,25 @@ pub fn generate_deserialization_impl(
     let trait_path = mode.trait_path(&lifetime, &arena_type);
     let method = generate_deserialization_method(mode, &lifetime, &arena_type, body);
     let nullable_method = is_value_type.then(|| quote! {
+        #[inline]
         fn deserialize_nullable(reader: &mut memorypack::MemoryPackReader<#lifetime>) -> Result<Option<Self>, memorypack::MemoryPackError> {
             <Self as memorypack::MemoryPackFixedSize>::deserialize_nullable_value(reader)
         }
     });
 
     quote! {
+        #[automatically_derived]
         impl #impl_generics #trait_path for #name #type_generics #where_clause {
-            #[inline]
             #method
 
             #nullable_method
+
+            #extra_items
         }
     }
 }
 
-fn prepare_deserialization_generics(
+pub fn prepare_deserialization_generics(
     input: &DeriveInput,
     mode: DeserializationMode
 ) -> (Generics, Lifetime, Ident) {
@@ -384,11 +392,13 @@ fn generate_deserialization_method(
 ) -> TokenStream {
     match mode {
         DeserializationMode::Input => quote! {
+            #[inline]
             fn deserialize(reader: &mut memorypack::MemoryPackReader<#lifetime>) -> Result<Self, memorypack::MemoryPackError> {
                 #body
             }
         },
         DeserializationMode::Arena => quote! {
+            #[inline]
             fn deserialize_in(reader: &mut memorypack::MemoryPackReader<'_>, arena: &#lifetime #arena_type) -> Result<Self, memorypack::MemoryPackError> {
                 #body
             }
@@ -467,7 +477,7 @@ fn prepare_field_deserialization_bound(field: &Field, trait_path: &TokenStream) 
     parse_quote!(#field_type: #trait_path)
 }
 
-fn prepare_input_lifetime(generics: &Generics, name: &str) -> Lifetime {
+pub fn prepare_input_lifetime(generics: &Generics, name: &str) -> Lifetime {
     let mut lifetime_name = name.to_owned();
 
     while generics
@@ -480,7 +490,7 @@ fn prepare_input_lifetime(generics: &Generics, name: &str) -> Lifetime {
     Lifetime::new(&lifetime_name, Span::call_site())
 }
 
-fn prepare_arena_type(generics: &Generics) -> Ident {
+pub fn prepare_arena_type(generics: &Generics) -> Ident {
     let mut name = "MemoryPackAllocator".to_owned();
 
     while generics

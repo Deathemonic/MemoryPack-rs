@@ -65,8 +65,7 @@ impl<T: MemoryPackCircular + 'static> MemoryPackSerialize for MemoryPackReferenc
             .optional_state
             .get_or_insert_with(MemoryPackWriterOptionalState::new);
         let arena = state
-            .graph
-            .as_ref()
+            .graph()
             .map(|context| Rc::clone(&context.arena))
             .ok_or(MemoryPackError::ObjectReferenceNotFound(self.key.error_id()))?;
         let value = arena.get::<T>(self.key)?;
@@ -108,8 +107,7 @@ fn reader_graph<'a>(
     reader
         .optional_state
         .get_or_insert_with(MemoryPackReaderOptionalState::new)
-        .graph
-        .as_deref_mut()
+        .graph_mut()
         .ok_or(MemoryPackError::ObjectReferenceNotFound(reference_id))
 }
 
