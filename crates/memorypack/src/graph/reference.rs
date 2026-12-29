@@ -6,6 +6,7 @@ use crate::error::MemoryPackError;
 use crate::graph::arena::{GraphArena, ReferenceKey};
 use crate::reader::MemoryPackReader;
 use crate::serialization::format::OBJECT_REFERENCE_HEADER;
+use crate::serialization::state::{graph_reference, reader_graph, writer_graph};
 use crate::state::{MemoryPackReaderOptionalState, MemoryPackWriterOptionalState};
 use crate::traits::{MemoryPackDeserialize, MemoryPackSerialize};
 use crate::varint;
@@ -14,7 +15,7 @@ use crate::writer::MemoryPackWriter;
 const MAX_MEMBER_COUNT: usize = 249;
 
 pub struct MemoryPackReference<T> {
-    pub(super) key: ReferenceKey,
+    key: ReferenceKey,
     node_type: PhantomData<fn() -> T>
 }
 
@@ -30,15 +31,6 @@ pub trait MemoryPackCircular: Sized {
     ) -> Result<Self, MemoryPackError>;
 }
 
-impl<T> MemoryPackReference<T> {
-    pub(super) const fn from_key(key: ReferenceKey) -> Self {
-        Self {
-            key,
-            node_type: PhantomData
-        }
-    }
-}
-
 impl<T> Clone for MemoryPackReference<T> {
     fn clone(&self) -> Self { *self }
 }
@@ -46,7 +38,7 @@ impl<T> Clone for MemoryPackReference<T> {
 impl<T> Copy for MemoryPackReference<T> {}
 
 impl<T> Default for MemoryPackReference<T> {
-    fn default() -> Self { Self::from_key(ReferenceKey { arena: 0, index: 0 }) }
+    fn default() -> Self { from_key(ReferenceKey { arena: 0, index: 0 }) }
 }
 
 impl<T> fmt::Debug for MemoryPackReference<T> {
@@ -61,16 +53,13 @@ impl<T> Eq for MemoryPackReference<T> {}
 
 impl<T: MemoryPackCircular + 'static> MemoryPackSerialize for MemoryPackReference<T> {
     fn serialize(&self, writer: &mut MemoryPackWriter) -> Result<(), MemoryPackError> {
-        let state = writer
-            .optional_state
-            .get_or_insert_with(MemoryPackWriterOptionalState::new);
-        let arena = state
-            .graph
+        let state = writer.optional_state.get_or_insert_with(MemoryPackWriterOptionalState::new);
+        let arena = writer_graph(state)
             .as_ref()
             .map(|context| Rc::clone(&context.arena))
             .ok_or(MemoryPackError::ObjectReferenceNotFound(self.key.error_id()))?;
         let value = arena.get::<T>(self.key)?;
-        let (existing, reference_id) = state.get_or_add_graph_reference(self.key)?;
+        let (existing, reference_id) = graph_reference(state, self.key)?;
 
         if existing {
             return writer.write_object_reference_id(reference_id);
@@ -86,29 +75,35 @@ impl<'de, T: MemoryPackCircular + 'static> MemoryPackDeserialize<'de> for Memory
 
         if header == OBJECT_REFERENCE_HEADER {
             let reference_id = read_reference_id(reader)?;
-            let key = reader_graph(reader, reference_id)?.resolve::<T>(reference_id)?;
+            let key = arena(reader, reference_id)?.resolve::<T>(reference_id)?;
 
-            return Ok(Self::from_key(key));
+            return Ok(from_key(key));
         }
 
         let lengths = read_lengths(reader, header)?;
         let reference_id = read_reference_id(reader)?;
-        let key = reader_graph(reader, reference_id)?.reserve::<T>(reference_id)?;
+        let key = arena(reader, reference_id)?.reserve::<T>(reference_id)?;
         let value = T::deserialize_circular(reader, &lengths)?;
-        reader_graph(reader, reference_id)?.initialize(key, value)?;
+        arena(reader, reference_id)?.initialize(key, value)?;
 
-        Ok(Self::from_key(key))
+        Ok(from_key(key))
     }
 }
 
-fn reader_graph<'a>(
+pub const fn from_key<T>(key: ReferenceKey) -> MemoryPackReference<T> {
+    MemoryPackReference {
+        key,
+        node_type: PhantomData
+    }
+}
+
+pub const fn key<T>(reference: MemoryPackReference<T>) -> ReferenceKey { reference.key }
+
+fn arena<'a>(
     reader: &'a mut MemoryPackReader,
     reference_id: u32
 ) -> Result<&'a mut GraphArena, MemoryPackError> {
-    reader
-        .optional_state
-        .get_or_insert_with(MemoryPackReaderOptionalState::new)
-        .graph
+    reader_graph(reader.optional_state.get_or_insert_with(MemoryPackReaderOptionalState::new))
         .as_deref_mut()
         .ok_or(MemoryPackError::ObjectReferenceNotFound(reference_id))
 }

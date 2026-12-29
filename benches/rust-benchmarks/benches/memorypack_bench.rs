@@ -67,6 +67,23 @@ struct ComplexDataNoString {
 }
 
 #[derive(MemoryPackable, Clone)]
+struct ComplexDataDict {
+    id: i32,
+    name: String,
+    numbers: Vec<i32>,
+    properties: Dictionary<String, String>,
+    nested: Option<SimpleData>
+}
+
+#[derive(MemoryPackable, Clone)]
+struct ComplexDataNoStringDict {
+    id: i32,
+    numbers: Vec<i32>,
+    properties: Dictionary<i32, i32>,
+    nested: Option<SimpleDataNoString>
+}
+
+#[derive(MemoryPackable, Clone)]
 #[memorypack(version_tolerant)]
 struct VersionTolerantData {
     #[memorypack(order = 0)]
@@ -130,9 +147,7 @@ fn create_complex_data() -> ComplexData {
         id: 100,
         name: "Complex Test".to_string(),
         numbers: (1..=100).collect(),
-        properties: (1..=50)
-            .map(|i| (format!("key{i}"), format!("value{i}")))
-            .collect(),
+        properties: (1..=50).map(|i| (format!("key{i}"), format!("value{i}"))).collect(),
         nested: Some(SimpleData {
             id: 1,
             name: "Nested".to_string(),
@@ -152,6 +167,34 @@ const fn create_simple_data_no_string() -> SimpleDataNoString {
 
 fn create_complex_data_no_string() -> ComplexDataNoString {
     ComplexDataNoString {
+        id: 100,
+        numbers: (1..=100).collect(),
+        properties: (1..=50).map(|i| (i, i * 10)).collect(),
+        nested: Some(SimpleDataNoString {
+            id: 1,
+            value: 1.23,
+            is_active: false
+        })
+    }
+}
+
+fn create_complex_data_dict() -> ComplexDataDict {
+    ComplexDataDict {
+        id: 100,
+        name: "Complex Test".to_string(),
+        numbers: (1..=100).collect(),
+        properties: (1..=50).map(|i| (format!("key{i}"), format!("value{i}"))).collect(),
+        nested: Some(SimpleData {
+            id: 1,
+            name: "Nested".to_string(),
+            value: 1.23,
+            is_active: false
+        })
+    }
+}
+
+fn create_complex_data_no_string_dict() -> ComplexDataNoStringDict {
+    ComplexDataNoStringDict {
         id: 100,
         numbers: (1..=100).collect(),
         properties: (1..=50).map(|i| (i, i * 10)).collect(),
@@ -456,5 +499,49 @@ fn deserialize_arena(bencher: Bencher) {
                 .expect(ARENA_FIXTURE_VALID);
 
         black_box(value);
+    });
+}
+
+#[divan::bench]
+fn serialize_complex_dict(bencher: Bencher) {
+    let data = create_complex_data_dict();
+
+    bencher.bench_local(|| {
+        MemoryPackSerializer::serialize(black_box(&data))
+            .expect("benchmark fixture must serialize and deserialize successfully")
+    });
+}
+
+#[divan::bench]
+fn deserialize_complex_dict(bencher: Bencher) {
+    let data = create_complex_data_dict();
+    let bytes = MemoryPackSerializer::serialize(&data)
+        .expect("benchmark fixture must serialize and deserialize successfully");
+
+    bencher.bench_local(|| {
+        MemoryPackSerializer::deserialize::<ComplexDataDict>(black_box(&bytes))
+            .expect("benchmark fixture must serialize and deserialize successfully")
+    });
+}
+
+#[divan::bench]
+fn serialize_complex_no_string_dict(bencher: Bencher) {
+    let data = create_complex_data_no_string_dict();
+
+    bencher.bench_local(|| {
+        MemoryPackSerializer::serialize(black_box(&data))
+            .expect("benchmark fixture must serialize and deserialize successfully")
+    });
+}
+
+#[divan::bench]
+fn deserialize_complex_no_string_dict(bencher: Bencher) {
+    let data = create_complex_data_no_string_dict();
+    let bytes = MemoryPackSerializer::serialize(&data)
+        .expect("benchmark fixture must serialize and deserialize successfully");
+
+    bencher.bench_local(|| {
+        MemoryPackSerializer::deserialize::<ComplexDataNoStringDict>(black_box(&bytes))
+            .expect("benchmark fixture must serialize and deserialize successfully")
     });
 }

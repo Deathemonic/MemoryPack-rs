@@ -15,6 +15,7 @@ impl<T> MultiDimArray<T> {
         let total: usize = dimensions.iter().product();
 
         assert_eq!(total, data.len(), "Data length must match product ordered_field dimensions");
+
         Self { dimensions, data }
     }
 

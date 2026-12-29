@@ -343,8 +343,8 @@ macro_rules! exact_case {
     ($test:ident, $fixture:literal, $value:expr) => {
         #[test]
         fn $test() -> TestResult {
-            let value = $value;
-            exact($fixture, &value)
+            exact($fixture, &$value)?;
+            Ok(())
         }
     };
 }
@@ -352,27 +352,7 @@ macro_rules! exact_case {
 macro_rules! semantic_case {
     ($test:ident, $fixture:literal, $value:expr) => {
         #[test]
-        fn $test() -> TestResult {
-            let value = $value;
-            semantic($fixture, &value)
-        }
-    };
-}
-
-macro_rules! exact_options_case {
-    ($test:ident, $fixture:literal, $value:expr, $options:expr) => {
-        #[test]
-        fn $test() -> TestResult {
-            let value = $value;
-            exact_with_options($fixture, &value, &$options)
-        }
-    };
-}
-
-macro_rules! round_trip_case {
-    ($test:ident, $fixture:literal, $type:ty) => {
-        #[test]
-        fn $test() -> TestResult { round_trip::<$type>($fixture) }
+        fn $test() -> TestResult { semantic($fixture, &$value) }
     };
 }
 
@@ -403,10 +383,7 @@ impl MemoryPackFormatter<Option<Ipv4Addr>> for Ipv4Formatter {
             MemoryPackError::SerializationError("IPv4 address cannot be null".into())
         })?;
 
-        value
-            .octets()
-            .into_iter()
-            .try_for_each(|octet| writer.write_u8(octet))
+        value.octets().into_iter().try_for_each(|octet| writer.write_u8(octet))
     }
 
     fn deserialize(reader: &mut MemoryPackReader<'_>) -> Result<Option<Ipv4Addr>, MemoryPackError> {
@@ -430,25 +407,16 @@ fn custom_formatter() -> TestResult {
         port: 8080
     };
 
-    exact(fixture, &endpoint)?;
-    let decoded = MemoryPackSerializer::deserialize::<CustomFormattedEndpoint>(&csharp(fixture)?)?;
+    let CustomFormattedEndpoint { id, address, port } = endpoint;
+    let tuple = CustomFormattedTuple(id, address, port);
+    let generic = CustomFormattedGeneric { id, address, port };
 
+    let (decoded, rust) = check_bytes(&csharp(fixture)?, &endpoint, fixture)?;
     assert_eq!(decoded, endpoint);
-
-    Ok(())
+    check_bytes(&rust, &tuple, fixture)?;
+    check_bytes(&rust, &generic, fixture)?;
+    write_rust(fixture, &rust)
 }
-
-exact_case!(
-    custom_formatter_tuple,
-    "167_custom_formatter.bytes",
-    CustomFormattedTuple(42, Some(Ipv4Addr::new(192, 168, 1, 10)), 8080)
-);
-
-exact_case!(custom_formatter_generic, "167_custom_formatter.bytes", CustomFormattedGeneric {
-    id: 42,
-    address: Some(Ipv4Addr::new(192, 168, 1, 10)),
-    port: 8080
-});
 
 #[test]
 fn circular_reference() -> TestResult {
@@ -456,22 +424,14 @@ fn circular_reference() -> TestResult {
     let root = graph.root;
     let second = graph.insert(NodeWithCircular { id: 2, next: None })?;
     let third = graph.insert(NodeWithCircular { id: 3, next: None })?;
+
     graph.get_mut(root)?.next = Some(second);
     graph.get_mut(second)?.next = Some(third);
     graph.get_mut(third)?.next = Some(root);
 
-    exact("132_circular_reference.bytes", &graph)?;
-    let decoded = MemoryPackSerializer::deserialize::<MemoryPackGraph<NodeWithCircular>>(&csharp(
-        "132_circular_reference.bytes"
-    )?)?;
-    let second = decoded
-        .get(decoded.root)?
-        .next
-        .ok_or("missing second node")?;
-    let third = decoded
-        .get(second)?
-        .next
-        .ok_or("missing third node")?;
+    let decoded = exact("132_circular_reference.bytes", &graph)?;
+    let second = decoded.get(decoded.root)?.next.ok_or("missing second node")?;
+    let third = decoded.get(second)?.next.ok_or("missing third node")?;
 
     assert_eq!(
         (decoded.get(decoded.root)?.id, decoded.get(second)?.id, decoded.get(third)?.id),
@@ -488,10 +448,7 @@ fn self_reference() -> TestResult {
     let root = graph.root;
     graph.get_mut(root)?.next = Some(root);
 
-    exact("165_self_reference.bytes", &graph)?;
-    let decoded = MemoryPackSerializer::deserialize::<MemoryPackGraph<NodeWithCircular>>(&csharp(
-        "165_self_reference.bytes"
-    )?)?;
+    let decoded = exact("165_self_reference.bytes", &graph)?;
 
     assert_eq!(decoded.get(decoded.root)?.next, Some(decoded.root));
 
@@ -503,21 +460,13 @@ fn shared_reference() -> TestResult {
     let mut graph = MemoryPackGraph::new(SharedCircularRoot { left: None, right: None });
     let child = graph.insert(NodeWithCircular { id: 7, next: None })?;
     let root = graph.root;
+
     graph.get_mut(root)?.left = Some(child);
     graph.get_mut(root)?.right = Some(child);
 
-    exact("166_shared_reference.bytes", &graph)?;
-    let mut decoded = MemoryPackSerializer::deserialize::<MemoryPackGraph<SharedCircularRoot>>(
-        &csharp("166_shared_reference.bytes")?
-    )?;
-    let left = decoded
-        .get(decoded.root)?
-        .left
-        .ok_or("missing left node")?;
-    let right = decoded
-        .get(decoded.root)?
-        .right
-        .ok_or("missing right node")?;
+    let mut decoded = exact("166_shared_reference.bytes", &graph)?;
+    let left = decoded.get(decoded.root)?.left.ok_or("missing left node")?;
+    let right = decoded.get(decoded.root)?.right.ok_or("missing right node")?;
     decoded.get_mut(left)?.id = 42;
 
     assert_eq!(left, right);
@@ -553,24 +502,14 @@ fn bitarray() -> TestResult {
 
 fn csharp_dir() -> PathBuf {
     env::var_os("MEMORYPACK_DOTNET_FIXTURES").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("fixtures")
-                .join("c#")
-        },
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("fixtures").join("c#"),
         PathBuf::from
     )
 }
 
 fn rust_dir() -> PathBuf {
     env::var_os("MEMORYPACK_RUST_FIXTURES").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("fixtures")
-                .join("rust")
-        },
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("fixtures").join("rust"),
         PathBuf::from
     )
 }
@@ -584,35 +523,26 @@ fn write_rust(name: &str, bytes: &[u8]) -> TestResult {
     Ok(())
 }
 
-fn exact<T: MemoryPackSerialize + MemoryPackDeserializeOwned>(name: &str, value: &T) -> TestResult {
+fn check_bytes<T: MemoryPackSerialize + MemoryPackDeserializeOwned>(
+    bytes: &[u8],
+    value: &T,
+    name: &str
+) -> TestResult<(T, Vec<u8>)> {
     let rust = MemoryPackSerializer::serialize(value)?;
-    let csharp_bytes = csharp(name)?;
-
-    assert_eq!(rust, csharp_bytes, "{name}");
-    let decoded = MemoryPackSerializer::deserialize::<T>(&csharp_bytes)?;
-
-    assert_eq!(
-        MemoryPackSerializer::serialize(&decoded)?,
-        csharp_bytes,
-        "{name} decoded round-trip"
-    );
-
-    write_rust(name, &rust)
+    assert_eq!(rust, bytes, "{name}");
+    let decoded = MemoryPackSerializer::deserialize::<T>(bytes)?;
+    assert_eq!(MemoryPackSerializer::serialize(&decoded)?, bytes, "{name} decoded round-trip");
+    Ok((decoded, rust))
 }
 
-fn exact_with_options<T: MemoryPackSerialize + MemoryPackDeserializeOwned>(
+fn exact<T: MemoryPackSerialize + MemoryPackDeserializeOwned>(
     name: &str,
-    value: &T,
-    options: &memorypack::MemoryPackSerializerOptions
-) -> TestResult {
-    let rust = MemoryPackSerializer::serialize_with_options(value, options)?;
-    let csharp_bytes = csharp(name)?;
-
-    assert_eq!(rust, csharp_bytes, "{name}");
-    let decoded = MemoryPackSerializer::deserialize::<T>(&csharp_bytes)?;
-    let _ = MemoryPackSerializer::serialize_with_options(&decoded, options)?;
-
-    write_rust(name, &rust)
+    value: &T
+) -> TestResult<T> {
+    let bytes = csharp(name)?;
+    let (decoded, rust) = check_bytes(&bytes, value, name)?;
+    write_rust(name, &rust)?;
+    Ok(decoded)
 }
 
 fn semantic<T: MemoryPackSerialize + MemoryPackDeserializeOwned + PartialEq + Debug>(
@@ -623,7 +553,6 @@ fn semantic<T: MemoryPackSerialize + MemoryPackDeserializeOwned + PartialEq + De
     let decoded = MemoryPackSerializer::deserialize::<T>(&csharp(name)?)?;
 
     assert_eq!(&decoded, value, "{name}");
-    let _ = MemoryPackSerializer::serialize(&decoded)?;
 
     write_rust(name, &rust)
 }
@@ -638,56 +567,40 @@ fn round_trip<T: MemoryPackSerialize + MemoryPackDeserializeOwned>(name: &str) -
     write_rust(name, &rust)
 }
 
-exact_case!(byte, "01_byte.bytes", 255_u8);
-
-exact_case!(sbyte, "02_sbyte.bytes", -128_i8);
-
-exact_case!(short, "03_short.bytes", -32768_i16);
-
-exact_case!(ushort, "04_ushort.bytes", 65535_u16);
-
-exact_case!(int, "05_int.bytes", 42_i32);
-
-exact_case!(uint, "06_uint.bytes", u32::MAX);
-
-exact_case!(long, "07_long.bytes", i64::MIN);
-
-exact_case!(ulong, "08_ulong.bytes", u64::MAX);
-
-exact_case!(float, "09_float.bytes", SAMPLE_FLOAT);
-
-exact_case!(double, "10_double.bytes", 2_718_281_828_459_045_f64 / 1_000_000_000_000_000.0);
-
-exact_case!(bool_true, "11_bool_true.bytes", true);
-
-exact_case!(bool_false, "12_bool_false.bytes", false);
-
-exact_case!(char, "13_char.bytes", 'A');
-
-exact_case!(string, "14_string.bytes", "Hello, MemoryPack!".to_owned());
-
-exact_case!(string_empty, "15_string_empty.bytes", String::new());
-
-exact_case!(string_null, "16_string_null.bytes", Option::<String>::None);
-
-exact_case!(decimal, "17_decimal.bytes", rust_decimal_macros::dec!(123.456));
-
-exact_case!(half, "18_half.bytes", half::f16::from_f32(314.0 / 100.0));
-
-exact_case!(int128, "19_int128.bytes", ((12345_i128) << 64) | 67890);
-
-exact_case!(uint128, "20_uint128.bytes", ((99999_u128) << 64) | 88888);
-
+#[test]
+fn primitives() -> TestResult {
+    exact("01_byte.bytes", &255_u8)?;
+    exact("02_sbyte.bytes", &-128_i8)?;
+    exact("03_short.bytes", &-32768_i16)?;
+    exact("04_ushort.bytes", &65535_u16)?;
+    exact("05_int.bytes", &42_i32)?;
+    exact("06_uint.bytes", &u32::MAX)?;
+    exact("07_long.bytes", &i64::MIN)?;
+    exact("08_ulong.bytes", &u64::MAX)?;
+    exact("09_float.bytes", &SAMPLE_FLOAT)?;
+    exact("10_double.bytes", &(2_718_281_828_459_045_f64 / 1_000_000_000_000_000.0))?;
+    exact("11_bool_true.bytes", &true)?;
+    exact("12_bool_false.bytes", &false)?;
+    exact("13_char.bytes", &'A')?;
+    exact("14_string.bytes", &"Hello, MemoryPack!".to_owned())?;
+    exact("15_string_empty.bytes", &String::new())?;
+    exact("16_string_null.bytes", &Option::<String>::None)?;
+    exact("17_decimal.bytes", &rust_decimal_macros::dec!(123.456))?;
+    exact("18_half.bytes", &(half::f16::from_f32(314.0 / 100.0)))?;
+    exact("19_int128.bytes", &(((12345_i128) << 64) | 67890))?;
+    exact("20_uint128.bytes", &(((99999_u128) << 64) | 88888))?;
+    Ok(())
+}
 exact_case!(
     guid,
     "21_guid.bytes",
     uuid::Uuid::from_bytes([
-        0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, 0x9A,
-        0xBC
+        0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, 0x9a,
+        0xbc
     ])
 );
 
-exact_case!(rune, "22_rune.bytes", 0x1F389_i32);
+exact_case!(rune, "22_rune.bytes", 0x1f389_i32);
 
 exact_case!(
     biginteger,
@@ -795,10 +708,7 @@ exact_case!(stack, "69_stack.bytes", [1, 2, 3].into_iter().collect::<VecDeque<_>
 exact_case!(
     sortedset,
     "71_sortedset.bytes",
-    ["zebra", "apple", "mango"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
+    ["zebra", "apple", "mango"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>()
 );
 
 exact_case!(
@@ -809,17 +719,28 @@ exact_case!(
         .collect::<BTreeMap<_, _>>()
 );
 
-exact_case!(ienumerable, "82_ienumerable.bytes", vec![1, 2, 3]);
-
-exact_case!(icollection, "83_icollection.bytes", vec![1, 2, 3]);
-
-exact_case!(ilist, "84_ilist.bytes", vec![1, 2, 3]);
-
-exact_case!(ireadonlycollection, "85_ireadonlycollection.bytes", vec![1, 2, 3]);
-
-exact_case!(ireadonlylist, "86_ireadonlylist.bytes", vec![1, 2, 3]);
-
-exact_case!(collection, "78_collection.bytes", vec![1, 2, 3]);
+#[test]
+fn integer_collections() -> TestResult {
+    let values = vec![1_i32, 2, 3];
+    let rust = MemoryPackSerializer::serialize(&values)?;
+    for name in [
+        "103_iimmutablelist.bytes",
+        "78_collection.bytes",
+        "82_ienumerable.bytes",
+        "83_icollection.bytes",
+        "84_ilist.bytes",
+        "85_ireadonlycollection.bytes",
+        "86_ireadonlylist.bytes",
+        "94_blockingcollection.bytes",
+        "95_immutablearray.bytes",
+        "99_immutablequeue.bytes"
+    ] {
+        assert_eq!(csharp(name)?, rust, "{name}");
+        write_rust(name, &rust)?;
+    }
+    assert_eq!(MemoryPackSerializer::deserialize::<Vec<i32>>(&rust)?, values);
+    Ok(())
+}
 
 exact_case!(readonlycollection, "79_readonlycollection.bytes", vec![
     "a".to_owned(),
@@ -844,10 +765,6 @@ exact_case!(concurrentqueue, "91_concurrentqueue.bytes", vec![
 
 exact_case!(concurrentstack, "92_concurrentstack.bytes", memorypack::Stack(vec![3, 2, 1]));
 
-exact_case!(blockingcollection, "94_blockingcollection.bytes", vec![1, 2, 3]);
-
-exact_case!(immutablearray, "95_immutablearray.bytes", vec![1, 2, 3]);
-
 exact_case!(immutablelist, "96_immutablelist.bytes", vec![
     "a".to_owned(),
     "b".to_owned(),
@@ -857,13 +774,8 @@ exact_case!(immutablelist, "96_immutablelist.bytes", vec![
 exact_case!(
     immutablesortedset,
     "98_immutablesortedset.bytes",
-    ["z", "a", "m"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
+    ["z", "a", "m"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>()
 );
-
-exact_case!(immutablequeue, "99_immutablequeue.bytes", vec![1, 2, 3]);
 
 exact_case!(immutablestack, "100_immutablestack.bytes", memorypack::Stack(vec![3, 2, 1]));
 
@@ -872,8 +784,6 @@ exact_case!(
     "102_immutablesorteddictionary.bytes",
     iter::once(("key".to_owned(), 42)).collect::<BTreeMap<_, _>>()
 );
-
-exact_case!(iimmutablelist, "103_iimmutablelist.bytes", vec![1, 2, 3]);
 
 exact_case!(person_class, "108_person_class.bytes", Person {
     age: 42,
@@ -1065,15 +975,13 @@ exact_case!(double_max, "142_double_max.bytes", f64::MAX);
 
 exact_case!(double_min, "143_double_min.bytes", f64::MIN);
 
-exact_case!(double_nan, "137_double_nan.bytes", f64::from_bits(0xFFF8_0000_0000_0000));
+exact_case!(double_nan, "137_double_nan.bytes", f64::from_bits(0xfff8_0000_0000_0000));
 
-exact_case!(float_nan, "140_float_nan.bytes", f32::from_bits(0xFFC0_0000));
+exact_case!(float_nan, "140_float_nan.bytes", f32::from_bits(0xffc0_0000));
 
 exact_case!(double_epsilon, "141_double_epsilon.bytes", f64::from_bits(1));
 
 exact_case!(large_array, "135_large_array_10k.bytes", (0..10000).collect::<Vec<i32>>());
-
-exact_case!(list_empty_duplicate, "144_list_empty.bytes", Vec::<i32>::new());
 
 exact_case!(
     string_utf8,
@@ -1108,9 +1016,7 @@ exact_case!(priorityqueue, "72_priorityqueue.bytes", vec![
 exact_case!(
     sortedlist,
     "75_sortedlist.bytes",
-    [("a".to_owned(), 1_i32), ("b".to_owned(), 2_i32)]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>()
+    [("a".to_owned(), 1_i32), ("b".to_owned(), 2_i32)].into_iter().collect::<BTreeMap<_, _>>()
 );
 
 exact_case!(custom_list, "128_custom_list.bytes", vec![10, 20, 30]);
@@ -1170,19 +1076,24 @@ exact_case!(
         timestamp: None
     }
 );
-exact_options_case!(
-    string_utf16,
-    "134_string_utf16.bytes",
-    "Hello MemoryPack! こんにちは 你好 مرحبا".to_owned(),
-    memorypack::MemoryPackSerializerOptions::UTF16
-);
+#[test]
+fn string_utf16() -> TestResult {
+    let name = "134_string_utf16.bytes";
+    let value = "Hello MemoryPack! こんにちは 你好 مرحبا".to_owned();
+    let rust = MemoryPackSerializer::serialize_with_options(
+        &value,
+        &memorypack::MemoryPackSerializerOptions::UTF16
+    )?;
+    let bytes = csharp(name)?;
+    assert_eq!(rust, bytes);
+    assert_eq!(MemoryPackSerializer::deserialize::<String>(&bytes)?, value);
+    write_rust(name, &rust)
+}
 
 semantic_case!(
     hashset,
     "70_hashset.bytes",
-    [3, 1, 4, 1, 5, 9, 2, 6]
-        .into_iter()
-        .collect::<HashSet<_>>()
+    [3, 1, 4, 1, 5, 9, 2, 6].into_iter().collect::<HashSet<_>>()
 );
 
 semantic_case!(
@@ -1196,9 +1107,7 @@ semantic_case!(
 semantic_case!(
     dictionary_int_key,
     "74_dictionary_int_key.bytes",
-    [(1, "one".to_owned()), (2, "two".to_owned())]
-        .into_iter()
-        .collect::<HashMap<_, _>>()
+    [(1, "one".to_owned()), (2, "two".to_owned())].into_iter().collect::<HashMap<_, _>>()
 );
 
 semantic_case!(iset, "87_iset.bytes", [1, 2, 3].into_iter().collect::<HashSet<_>>());
@@ -1250,22 +1159,20 @@ semantic_case!(
 semantic_case!(
     large_dictionary,
     "136_large_dict_1k.bytes",
-    (0..1000)
-        .map(|x| (format!("key{x}"), x))
-        .collect::<HashMap<_, _>>()
+    (0..1000).map(|x| (format!("key{x}"), x)).collect::<HashMap<_, _>>()
 );
 
 semantic_case!(
     custom_dictionary,
     "129_custom_dictionary.bytes",
-    [("a".to_owned(), 1_i32), ("b".to_owned(), 2_i32)]
-        .into_iter()
-        .collect::<HashMap<_, _>>()
+    [("a".to_owned(), 1_i32), ("b".to_owned(), 2_i32)].into_iter().collect::<HashMap<_, _>>()
 );
 
-round_trip_case!(nullable_datetime_value, "56_nullable_datetime_value.bytes", Option<Timestamp>);
-
-round_trip_case!(nullable_datetime_null, "57_nullable_datetime_null.bytes", Option<Timestamp>);
+#[test]
+fn nullable_datetime() -> TestResult {
+    round_trip::<Option<Timestamp>>("56_nullable_datetime_value.bytes")?;
+    round_trip::<Option<Timestamp>>("57_nullable_datetime_null.bytes")
+}
 
 semantic_case!(
     readonlydictionary,

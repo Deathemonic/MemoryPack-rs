@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use memorypack::{
+    MemoryPackDeserialize,
     MemoryPackError,
     MemoryPackReader,
     MemoryPackSerializer,
@@ -17,6 +18,49 @@ fn utf8_wire(bytes: &[u8]) -> Vec<u8> {
     wire.extend_from_slice(bytes);
 
     wire
+}
+
+#[test]
+fn short_utf8_headers_count_code_units() -> Result<(), MemoryPackError> {
+    for length in 4..=17 {
+        let value = format!("{}🚀", "x".repeat(length - 4));
+        let bytes = MemoryPackSerializer::serialize(&value)?;
+        let units = value.encode_utf16().count() as i32;
+
+        assert_eq!(bytes[..4], (!(length as i32)).to_le_bytes());
+        assert_eq!(bytes[4..8], units.to_le_bytes());
+        assert_eq!(bytes[8..], *value.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn utf8_rejects_invalid_bytes_at_every_offset() {
+    for length in (1..=72).chain([127, 128, 129, 255, 256, 257]) {
+        let mut wire = utf8_wire(&vec![b'a'; length]);
+        for offset in 8..wire.len() {
+            wire[offset] = 0xff;
+            assert!(matches!(
+                MemoryPackReader::new(&wire).read_str(),
+                Err(MemoryPackError::InvalidUtf8)
+            ));
+            wire[offset] = b'a';
+        }
+    }
+}
+
+#[test]
+fn nullable_strings_distinguish_null_empty_and_utf8() -> Result<(), MemoryPackError> {
+    let mut wire = (-1_i32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&0_i32.to_le_bytes());
+    wire.extend(utf8_wire("東京".as_bytes()));
+    let mut owned = MemoryPackReader::new(&wire);
+    let mut borrowed = MemoryPackReader::new(&wire);
+    for expected in [None, Some(""), Some("東京")] {
+        assert_eq!(Option::<String>::deserialize(&mut owned)?.as_deref(), expected);
+        assert_eq!(Option::<&str>::deserialize(&mut borrowed)?, expected);
+    }
+    Ok(())
 }
 
 fn utf16_wire(units: &[u16]) -> Vec<u8> {
@@ -72,11 +116,11 @@ fn owned_strings_preserve_all_characters_and_encoding_boundaries() -> Result<(),
 fn rejects_invalid_utf8_and_surrogates() {
     for invalid in [
         &[0x80][..],
-        &[0xC0, 0xAF],
-        &[0xED, 0xA0, 0x80],
-        &[0xF4, 0x90, 0x80, 0x80],
-        &[b'a', 0xFF],
-        &[0xE2, 0x82]
+        &[0xc0, 0xaf],
+        &[0xed, 0xa0, 0x80],
+        &[0xf4, 0x90, 0x80, 0x80],
+        &[b'a', 0xff],
+        &[0xe2, 0x82]
     ] {
         let mut bytes = utf8_wire(invalid);
 
@@ -94,7 +138,7 @@ fn rejects_invalid_utf8_and_surrogates() {
     for length in [63, 64, 65, 4096] {
         let mut invalid = vec![b'a'; length];
 
-        invalid[length - 1] = 0xFF;
+        invalid[length - 1] = 0xff;
         let bytes = utf8_wire(&invalid);
 
         assert!(matches!(
@@ -103,7 +147,7 @@ fn rejects_invalid_utf8_and_surrogates() {
         ));
     }
 
-    for units in [&[0xD800][..], &[0xDC00], &[0xD800, 0x0061], &[0x0061, 0xDC00]] {
+    for units in [&[0xd800][..], &[0xdc00], &[0xd800, 0x0061], &[0x0061, 0xdc00]] {
         let bytes = utf16_wire(units);
 
         assert!(matches!(
@@ -146,11 +190,7 @@ fn hashmap_string_keys_borrow_from_the_input() -> Result<(), MemoryPackError> {
     };
     let bytes = MemoryPackSerializer::serialize(&original)?;
     let decoded: Catalog<'_> = MemoryPackSerializer::deserialize(&bytes)?;
-    let (key, value) = decoded
-        .entries
-        .iter()
-        .next()
-        .expect("one catalog entry");
+    let (key, value) = decoded.entries.iter().next().expect("one catalog entry");
 
     assert_eq!((*key, *value), ("鍵🦀", 42));
     assert_eq!(key.as_ptr(), bytes[13..].as_ptr());
@@ -178,7 +218,7 @@ fn null_empty_and_valid_surrogate_pairs() -> Result<(), MemoryPackError> {
         assert_eq!(reader.position(), 4);
     }
 
-    let bytes = utf16_wire(&[0x0061, 0xD83D, 0xDC4B, 0x0062]);
+    let bytes = utf16_wire(&[0x0061, 0xd83d, 0xdc4b, 0x0062]);
 
     assert_eq!(MemoryPackReader::new(&bytes).read_string()?, "a👋b");
 

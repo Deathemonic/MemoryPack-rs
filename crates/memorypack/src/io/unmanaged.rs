@@ -7,8 +7,10 @@ pub unsafe trait MemoryPackUnmanaged: Copy + Sized + 'static {}
 
 macro_rules! impl_unmanaged {
     ($($ty:ty),+ $(,)?) => {
-        $(// SAFETY: these numeric primitives have no padding and accept every bit pattern.
-        unsafe impl MemoryPackUnmanaged for $ty {})+
+        $(
+            // SAFETY: these numeric primitives have no padding and accept every bit pattern.
+            unsafe impl MemoryPackUnmanaged for $ty {}
+        )+
     };
 }
 

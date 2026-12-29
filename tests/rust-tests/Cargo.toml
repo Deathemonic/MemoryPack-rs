@@ -15,7 +15,7 @@ half = { workspace = true, features = ["serde"] }
 num-bigint = { workspace = true, features = ["serde"] }
 num-complex = { workspace = true, features = ["serde"] }
 rust_decimal = { workspace = true, features = ["serde"] }
-rust_decimal_macros = { workspace = true }
+rust_decimal_macros = "1.40"
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde"] }
 

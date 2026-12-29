@@ -1,6 +1,7 @@
 mod generation;
 
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as Tokens;
 use quote::quote;
 use syn::{Data, DeriveInput, parse_macro_input};
 
@@ -11,109 +12,131 @@ use crate::generation::circular::{
     generate_graph_impl
 };
 use crate::generation::enums::{
+    generate_enum_deserialize_items,
     generate_enum_deserialize_safe,
     generate_enum_serialize,
+    generate_enum_serialize_items,
     generate_flags_impls,
     generate_transparent_deserialize,
-    generate_transparent_serialize
+    generate_transparent_deserialize_items,
+    generate_transparent_serialize,
+    generate_transparent_serialize_items
 };
 use crate::generation::helpers::{
     DeserializationMode,
-    generate_deserialization_impl,
-    generate_size_hint,
+    generate_field_size_hint,
     has_explicit_discriminants,
     has_repr_c,
+    inline_hint,
     is_single_field_i32,
+    prepare_arena_type,
+    prepare_input_lifetime,
     prepare_serialization_generics,
     should_skip_field
 };
-use crate::generation::regular::{generate_deserialize, generate_serialize};
-use crate::generation::unions::{generate_union_deserialize, generate_union_serialize};
+use crate::generation::regular::{
+    generate_arena_deserialize,
+    generate_deserialize,
+    generate_serialize
+};
+use crate::generation::unions::{
+    generate_union_deserialize,
+    generate_union_deserialize_items,
+    generate_union_serialize,
+    generate_union_serialize_items,
+    union_tags
+};
 use crate::generation::version_tolerant::{
+    generate_size_hint as generate_vt_size_hint,
     generate_version_tolerant_deserialize,
-    generate_version_tolerant_serialize
+    generate_version_tolerant_deserialize_items,
+    generate_version_tolerant_serialize,
+    generate_version_tolerant_serialize_items
 };
 use crate::generation::{fixed_size, unmanaged};
+
+type Codec = (Tokens, Tokens, Tokens, Tokens);
 
 #[proc_macro_derive(MemoryPackable, attributes(memorypack, tag))]
 pub fn derive_memorypack(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    let name = &input.ident;
-    let (_, ty_generics, _) = input.generics.split_for_impl();
+
+    expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
     let attrs = AttributeFlags::parse(&input.attrs);
+    validate_formatter_attributes(input, &attrs)?;
+    validate_arena_attributes(input, &attrs)?;
+    validate_member_count(input, &attrs)?;
+    let lifetime =
+        prepare_input_lifetime(&input.generics, DeserializationMode::Input.lifetime_name());
+    let (write, write_items, read, read_items) = generate_impls(input, &attrs, &lifetime)?;
+    let fixed = is_value_type(input, &attrs);
+    let nullable = fixed.then(|| nullable_read(&lifetime));
+    let serialize = serialize_impl(input, &attrs, (write, write_items));
+    let deserialize =
+        DeserializationMode::Input.generate_impl(input, &read, &quote! { #nullable #read_items });
+    let extra = extra_impls(input, &attrs);
+    Ok(quote! { #serialize #deserialize #extra })
+}
 
-    if let Err(error) = validate_formatter_attributes(&input, &attrs) {
-        return error.to_compile_error().into();
+fn nullable_read(lifetime: &syn::Lifetime) -> Tokens {
+    quote! {
+        #[inline]
+        fn deserialize_nullable(reader: &mut memorypack::MemoryPackReader<#lifetime>) -> Result<Option<Self>, memorypack::MemoryPackError> {
+            <Self as memorypack::MemoryPackFixedSize>::deserialize_nullable_value(reader)
+        }
     }
+}
 
-    if let Err(error) = validate_arena_attributes(&input, &attrs) {
-        return error.to_compile_error().into();
+fn extra_impls(input: &DeriveInput, attrs: &AttributeFlags) -> Tokens {
+    let arena = generate_arena_impl(input, attrs);
+    let fixed = is_value_type(input, attrs).then(|| fixed_size::generate_impl(input));
+    let graph = attrs.is_circular.then(|| generate_graph_impl(input));
+    let flags =
+        (attrs.is_flags && attrs.is_transparent).then(|| generate_flags_impls(&input.ident));
+    quote! { #arena #flags #graph #fixed }
+}
+
+fn serialize_impl(
+    input: &DeriveInput,
+    attrs: &AttributeFlags,
+    (body, items): (Tokens, Tokens)
+) -> Tokens {
+    let name = &input.ident;
+    let (_, ty, _) = input.generics.split_for_impl();
+    let generics = prepare_serialization_generics(input);
+    let (params, _, bounds) = generics.split_for_impl();
+    let methods = serialize_methods(input, attrs, &body);
+    quote! {
+        #[automatically_derived]
+        impl #params memorypack::MemoryPackSerialize for #name #ty #bounds {
+            #methods #items
+        }
     }
+}
 
-    let serialization_generics = prepare_serialization_generics(&input);
-    let (serialization_impl_generics, _, serialization_where_clause) =
-        serialization_generics.split_for_impl();
+fn serialize_methods(input: &DeriveInput, attrs: &AttributeFlags, body: &Tokens) -> Tokens {
+    let inline = inline_hint(&input.data);
+    let fixed = is_value_type(input, attrs);
+    let nullable = fixed.then(fixed_size::generate_nullable_serialize);
 
-    let (serialize_impl, deserialize_body) = match generate_impls(&input, &attrs) {
-        Ok(impls) => impls,
-        Err(error) => return error.to_compile_error().into()
-    };
-    let is_value_type = is_value_type(&input, &attrs);
-    let deserialize_impl = generate_deserialization_impl(
-        &input,
-        DeserializationMode::Input,
-        &deserialize_body,
-        is_value_type
-    );
-    let arena_impl = generate_arena_impl(&input, &attrs);
-    let fixed_size_impl = is_value_type.then(|| fixed_size::generate_impl(&input));
-    let nullable_serialize = is_value_type.then(fixed_size::generate_nullable_serialize);
-
-    let graph_impl = attrs
-        .is_circular
-        .then(|| generate_graph_impl(&input));
-
-    let flags_impl = if attrs.is_flags && attrs.is_transparent {
-        generate_flags_impls(name)
-    } else {
-        quote! {}
-    };
-
-    let size_hint_impl = if is_value_type {
+    let size = if fixed {
         quote! { <Self as memorypack::MemoryPackFixedSize>::SIZE }
     } else {
-        generate_size_hint(
-            &input.data,
-            attrs.is_union,
-            attrs.is_version_tolerant,
-            attrs.is_circular
-        )
+        generate_size_hint(&input.data, attrs)
     };
-
     quote! {
-        impl #serialization_impl_generics memorypack::MemoryPackSerialize for #name #ty_generics #serialization_where_clause {
-            #[inline]
-            fn serialize(&self, writer: &mut memorypack::MemoryPackWriter) -> Result<(), memorypack::MemoryPackError> {
-                #serialize_impl
-
-                Ok(())
-            }
-
-            #[inline]
-            fn serialized_size_hint(&self) -> usize {
-                #size_hint_impl
-            }
-
-            #nullable_serialize
+        #inline
+        fn serialize(&self, writer: &mut memorypack::MemoryPackWriter) -> Result<(), memorypack::MemoryPackError> {
+            #body
+            Ok(())
         }
-
-        #deserialize_impl
-        #arena_impl
-        #flags_impl
-        #graph_impl
-        #fixed_size_impl
+        #[inline]
+        fn serialized_size_hint(&self) -> usize { #size }
+        #nullable
     }
-    .into()
 }
 
 fn generate_arena_impl(
@@ -125,9 +148,11 @@ fn generate_arena_impl(
     }
 
     let mode = DeserializationMode::Arena;
-    let body = generate_deserialize(&input.data, mode);
+    let lifetime = prepare_input_lifetime(&input.generics, mode.lifetime_name());
+    let arena_type = prepare_arena_type(&input.generics);
+    let (body, extra) = generate_arena_deserialize(&input.data, &lifetime, &arena_type);
 
-    generate_deserialization_impl(input, mode, &body, false)
+    mode.generate_impl(input, &body, &extra)
 }
 
 fn is_value_type(input: &DeriveInput, attributes: &AttributeFlags) -> bool {
@@ -142,18 +167,150 @@ fn is_value_type(input: &DeriveInput, attributes: &AttributeFlags) -> bool {
 
 fn generate_impls(
     input: &DeriveInput,
-    attrs: &AttributeFlags
-) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
-    let name = &input.ident;
+    attrs: &AttributeFlags,
+    lifetime: &syn::Lifetime
+) -> syn::Result<Codec> {
+    Ok(match &input.data {
+        Data::Struct(data) if has_repr_c(&input.attrs) => unmanaged_codec(data, lifetime),
+        Data::Struct(data) if attrs.is_transparent && is_single_field_i32(data) => {
+            transparent_codec()
+        }
+        Data::Struct(_) => struct_codec(&input.data, attrs, lifetime),
+        Data::Enum(data) if attrs.is_union => union_codec(&input.ident, data, lifetime)?,
+        Data::Enum(data) => enum_codec(input, data, attrs)?,
+        Data::Union(_) => {
+            let message = "MemoryPackable cannot be derived for Rust unions";
+            return Err(syn::Error::new_spanned(input, message));
+        }
+    })
+}
 
+fn unmanaged_codec(data_struct: &syn::DataStruct, lifetime: &syn::Lifetime) -> Codec {
+    (
+        unmanaged::serialize(data_struct),
+        unmanaged::serialize_items(data_struct),
+        unmanaged::deserialize(data_struct, lifetime),
+        unmanaged::deserialize_items(data_struct, lifetime)
+    )
+}
+
+fn transparent_codec() -> Codec {
+    (
+        generate_transparent_serialize(),
+        generate_transparent_serialize_items(),
+        generate_transparent_deserialize(),
+        generate_transparent_deserialize_items()
+    )
+}
+
+fn struct_codec(data: &Data, attrs: &AttributeFlags, lifetime: &syn::Lifetime) -> Codec {
+    if attrs.is_circular {
+        return (
+            generate_circular_serialize(data),
+            quote! {},
+            generate_circular_deserialize(data),
+            quote! { const MIN_WIRE_SIZE: usize = 1; }
+        );
+    }
+
+    if attrs.is_version_tolerant {
+        return versioned_codec(data, lifetime);
+    }
+
+    let (serialize, items) = generate_serialize(data);
+    let (read, extra) = generate_deserialize(data, lifetime);
+
+    (serialize, items, read, extra)
+}
+
+fn versioned_codec(data: &Data, lifetime: &syn::Lifetime) -> Codec {
+    (
+        generate_version_tolerant_serialize(data),
+        generate_version_tolerant_serialize_items(data),
+        generate_version_tolerant_deserialize(data, lifetime),
+        generate_version_tolerant_deserialize_items(data, lifetime)
+    )
+}
+
+fn union_codec(
+    name: &syn::Ident,
+    data_enum: &syn::DataEnum,
+    lifetime: &syn::Lifetime
+) -> syn::Result<Codec> {
+    let tags = union_tags(data_enum)?;
+
+    Ok((
+        generate_union_serialize(data_enum, &tags),
+        generate_union_serialize_items(data_enum, &tags),
+        generate_union_deserialize(name, data_enum, &tags),
+        generate_union_deserialize_items(name, data_enum, lifetime)
+    ))
+}
+
+fn enum_codec(
+    input: &DeriveInput,
+    data_enum: &syn::DataEnum,
+    attrs: &AttributeFlags
+) -> syn::Result<Codec> {
+    if !attrs.has_repr_i32 && !has_explicit_discriminants(data_enum) {
+        return Err(syn::Error::new_spanned(
+            input,
+            "C-like enums for MemoryPack must have either #[repr(i32)] or explicit discriminants"
+        ));
+    }
+
+    Ok((
+        generate_enum_serialize(),
+        generate_enum_serialize_items(),
+        generate_enum_deserialize_safe(&input.ident, data_enum),
+        generate_enum_deserialize_items(&input.ident, data_enum)
+    ))
+}
+
+fn generate_size_hint(data: &Data, attrs: &AttributeFlags) -> Tokens {
+    match data {
+        _ if attrs.is_circular => quote! { 0 },
+        _ if attrs.is_version_tolerant => generate_vt_size_hint(data),
+        Data::Struct(structure) => {
+            let hints = structure.fields.iter().enumerate().filter_map(field_hint);
+            quote! { 1_usize #( + #hints )* }
+        }
+        Data::Enum(data) if attrs.is_union => union_hint(data),
+        Data::Enum(_) => quote! { 4 },
+        Data::Union(_) => quote! { 0 }
+    }
+}
+
+fn field_hint((index, field): (usize, &syn::Field)) -> Option<Tokens> {
+    let member = match &field.ident {
+        Some(_) if should_skip_field(field) => return None,
+        Some(name) => quote! { #name },
+        None => {
+            let index = syn::Index::from(index);
+            quote! { #index }
+        }
+    };
+
+    Some(generate_field_size_hint(field, &quote! { &self.#member }))
+}
+
+fn union_hint(data_enum: &syn::DataEnum) -> Tokens {
+    let Ok(tags) = union_tags(data_enum) else {
+        return quote! { 0 };
+    };
+
+    let variants = data_enum.variants.iter().zip(tags).map(|(variant, tag)| {
+        let name = &variant.ident;
+        let len = if tag < 250 { 1_usize } else { 3_usize };
+        quote! { Self::#name(inner) => #len + memorypack::MemoryPackSerialize::serialized_size_hint(inner) }
+    });
+    quote! { match self { #(#variants),* } }
+}
+
+fn validate_member_count(input: &DeriveInput, attrs: &AttributeFlags) -> syn::Result<()> {
     if let Data::Struct(data) = &input.data
         && !is_value_type(input, attrs)
-        && data
-            .fields
-            .iter()
-            .filter(|field| !should_skip_field(field))
-            .count()
-            >= 250
+        && data.fields.iter().filter(|field| !should_skip_field(field)).count() >= 250
     {
         return Err(syn::Error::new_spanned(
             input,
@@ -161,50 +318,7 @@ fn generate_impls(
         ));
     }
 
-    let impls = match &input.data {
-        Data::Struct(data_struct) if has_repr_c(&input.attrs) => {
-            (unmanaged::serialize(data_struct), unmanaged::deserialize(data_struct))
-        }
-        Data::Struct(data_struct) if attrs.is_transparent && is_single_field_i32(data_struct) => {
-            (generate_transparent_serialize(), generate_transparent_deserialize())
-        }
-        Data::Struct(_) if attrs.is_circular => {
-            (generate_circular_serialize(&input.data), generate_circular_deserialize(&input.data))
-        }
-        Data::Struct(_) if attrs.is_version_tolerant => (
-            generate_version_tolerant_serialize(&input.data),
-            generate_version_tolerant_deserialize(&input.data)
-        ),
-        Data::Struct(_) => (
-            generate_serialize(&input.data),
-            generate_deserialize(&input.data, DeserializationMode::Input)
-        ),
-        Data::Enum(data_enum) if attrs.is_union => {
-            (generate_union_serialize(data_enum), generate_union_deserialize(name, data_enum))
-        }
-        Data::Enum(data_enum) => {
-            let has_explicit = has_explicit_discriminants(data_enum);
-
-            if !attrs.has_repr_i32 && !has_explicit {
-                return Err(syn::Error::new_spanned(
-                    input,
-                    "C-like enums for MemoryPack must have either #[repr(i32)] or explicit discriminants"
-                ));
-            }
-
-            let deserialize = generate_enum_deserialize_safe(data_enum);
-
-            (generate_enum_serialize(), deserialize)
-        }
-        Data::Union(_) => {
-            return Err(syn::Error::new_spanned(
-                input,
-                "MemoryPackable cannot be derived for Rust unions"
-            ));
-        }
-    };
-
-    Ok(impls)
+    Ok(())
 }
 
 fn validate_arena_attributes(input: &DeriveInput, attributes: &AttributeFlags) -> syn::Result<()> {
@@ -227,52 +341,30 @@ fn validate_arena_attributes(input: &DeriveInput, attributes: &AttributeFlags) -
     Ok(())
 }
 
-fn validate_formatter_attributes(
-    input: &DeriveInput,
-    attributes: &AttributeFlags
-) -> syn::Result<()> {
-    if FieldAttributes::parse(&input.attrs)?
-        .formatter
-        .is_some()
-    {
-        return Err(syn::Error::new_spanned(
-            input,
-            "MemoryPack formatters must be applied to fields"
-        ));
+fn validate_formatter_attributes(input: &DeriveInput, attrs: &AttributeFlags) -> syn::Result<()> {
+    reject_formatter(&input.attrs, input)?;
+
+    if let Data::Enum(data) = &input.data {
+        for variant in &data.variants {
+            reject_formatter(&variant.attrs, variant)?;
+        }
     }
 
-    let fields: Vec<_> = match &input.data {
-        Data::Struct(data) => data.fields.iter().collect(),
-        Data::Enum(data) => {
-            for variant in &data.variants {
-                if FieldAttributes::parse(&variant.attrs)?
-                    .formatter
-                    .is_some()
-                {
-                    return Err(syn::Error::new_spanned(
-                        variant,
-                        "MemoryPack formatters must be applied to struct fields"
-                    ));
-                }
-            }
-
-            data.variants
-                .iter()
-                .flat_map(|variant| &variant.fields)
-                .collect()
+    for field in generation::helpers::input_fields(input) {
+        if FieldAttributes::parse(&field.attrs)?.formatter.is_some() {
+            validate_formatter_field(input, attrs, field)?;
         }
-        Data::Union(data) => data.fields.named.iter().collect()
-    };
+    }
 
-    for field in fields {
-        if FieldAttributes::parse(&field.attrs)?
-            .formatter
-            .is_none()
-        {
-            continue;
-        }
+    Ok(())
+}
 
-        validate_formatter_field(input, attributes, field)?;
+fn reject_formatter(attrs: &[syn::Attribute], item: impl quote::ToTokens) -> syn::Result<()> {
+    if FieldAttributes::parse(attrs)?.formatter.is_some() {
+        return Err(syn::Error::new_spanned(
+            item,
+            "MemoryPack formatters must be applied to fields"
+        ));
     }
 
     Ok(())
@@ -280,29 +372,20 @@ fn validate_formatter_attributes(
 
 fn validate_formatter_field(
     input: &DeriveInput,
-    attributes: &AttributeFlags,
+    attrs: &AttributeFlags,
     field: &syn::Field
 ) -> syn::Result<()> {
-    let Data::Struct(structure) = &input.data else {
-        return Err(syn::Error::new_spanned(
-            field,
-            "MemoryPack formatters are supported on struct fields"
-        ));
-    };
-
-    if has_repr_c(&input.attrs) || (attributes.is_transparent && is_single_field_i32(structure)) {
-        return Err(syn::Error::new_spanned(
-            field,
+    let message = match &input.data {
+        Data::Struct(data)
+            if has_repr_c(&input.attrs) || (attrs.is_transparent && is_single_field_i32(data)) =>
+        {
             "MemoryPack formatters cannot be used with unmanaged layouts"
-        ));
-    }
-
-    if should_skip_field(field) {
-        return Err(syn::Error::new_spanned(
-            field,
+        }
+        Data::Struct(_) if should_skip_field(field) => {
             "MemoryPack formatters cannot be used on skipped fields"
-        ));
-    }
-
-    Ok(())
+        }
+        Data::Struct(_) => return Ok(()),
+        _ => "MemoryPack formatters are supported on struct fields"
+    };
+    Err(syn::Error::new_spanned(field, message))
 }

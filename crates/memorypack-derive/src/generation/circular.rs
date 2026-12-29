@@ -27,15 +27,10 @@ pub fn generate_graph_impl(input: &DeriveInput) -> TokenStream {
     quote! {
         impl #impl_generics memorypack::MemoryPackCircular for #name #ty_generics #where_clause {
             fn serialize_circular(&self, writer: &mut memorypack::MemoryPackWriter, reference_id: u32)
-                -> Result<(), memorypack::MemoryPackError> {
-                #serialize
-                Ok(())
-            }
+            -> Result<(), memorypack::MemoryPackError> { #serialize Ok(()) }
 
             fn deserialize_circular(reader: &mut memorypack::MemoryPackReader, lengths: &[usize])
-                -> Result<Self, memorypack::MemoryPackError> {
-                #deserialize
-            }
+            -> Result<Self, memorypack::MemoryPackError> { #deserialize }
         }
     }
 }

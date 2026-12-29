@@ -1,13 +1,27 @@
+use std::cell::RefCell;
+use std::mem;
+
 use crate::arena::{MemoryPackArena, MemoryPackDeserializeIn};
 use crate::error::MemoryPackError;
+use crate::io::helpers::{ser_fixed_size, ser_supports_direct_utf8};
+use crate::options::{MemoryPackSerializerOptions, StringEncoding};
 use crate::reader::MemoryPackReader;
-use crate::serializer_options::MemoryPackSerializerOptions;
 use crate::traits::{MemoryPackDeserialize, MemoryPackSerialize};
 use crate::writer::MemoryPackWriter;
 
 const DEFAULT_BUFFER_CAPACITY: usize = 64;
+const MAX_TLS_SCRATCH_CAPACITY: usize = 64 * 1024;
+
+thread_local! {
+    static TLS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub struct MemoryPackSerializer;
+
+struct ScratchWriterGuard<'a> {
+    slot: &'a RefCell<Vec<u8>>,
+    writer: MemoryPackWriter
+}
 
 impl MemoryPackSerializer {
     #[inline]
@@ -20,15 +34,22 @@ impl MemoryPackSerializer {
         value: &T,
         options: &MemoryPackSerializerOptions
     ) -> Result<Vec<u8>, MemoryPackError> {
-        let mut writer = MemoryPackWriter::with_capacity_and_options(
-            value
-                .serialized_size_hint()
-                .max(DEFAULT_BUFFER_CAPACITY),
-            *options
-        );
+        if let Some(size) = ser_fixed_size::<T>() {
+            return Ok(Self::serialize_fixed(value, size));
+        }
 
-        value.serialize(&mut writer)?;
-        Ok(writer.into_bytes())
+        if ser_supports_direct_utf8::<T>()
+            && T::HAS_FAST_SIZE_HINT
+            && options.string_encoding == StringEncoding::Utf8
+        {
+            return Ok(Self::serialize_direct_utf8(value));
+        }
+
+        if !T::HAS_FAST_SIZE_HINT && options.string_encoding == StringEncoding::Utf8 {
+            return Self::serialize_with_scratch(value, options);
+        }
+
+        Self::serialize_allocating(value, options)
     }
 
     #[inline]
@@ -43,9 +64,7 @@ impl MemoryPackSerializer {
     pub fn deserialize<'de, T: MemoryPackDeserialize<'de>>(
         data: &'de [u8]
     ) -> Result<T, MemoryPackError> {
-        let mut reader = MemoryPackReader::new(data);
-
-        T::deserialize(&mut reader)
+        T::deserialize_slice(data)
     }
 
     #[inline]
@@ -64,8 +83,101 @@ impl MemoryPackSerializer {
         data: &[u8],
         arena: &'arena Arena
     ) -> Result<T, MemoryPackError> {
-        let mut reader = MemoryPackReader::new(data);
+        T::deserialize_in_slice(data, arena)
+    }
 
-        T::deserialize_in(&mut reader, arena)
+    #[inline(always)]
+    fn serialize_fixed<T: MemoryPackSerialize>(value: &T, size: usize) -> Vec<u8> {
+        let mut buffer = Vec::with_capacity(size);
+
+        // SAFETY: `buffer` has capacity `size` and `write_fixed_unchecked`
+        // initializes all `size` bytes.
+        unsafe {
+            value.write_fixed_unchecked(buffer.as_mut_ptr());
+            buffer.set_len(size);
+        }
+
+        buffer
+    }
+
+    #[inline(always)]
+    fn serialize_direct_utf8<T: MemoryPackSerialize>(value: &T) -> Vec<u8> {
+        let size = value.serialized_size_hint();
+        let mut buffer = Vec::with_capacity(size);
+        // SAFETY: `buffer` has capacity `size` and `write_to_ptr_utf8`
+        // initializes all `size` bytes.
+        unsafe {
+            value.write_to_ptr_utf8(buffer.as_mut_ptr());
+            buffer.set_len(size);
+        }
+
+        buffer
+    }
+
+    #[inline(always)]
+    fn serialize_with_scratch<T: MemoryPackSerialize>(
+        value: &T,
+        options: &MemoryPackSerializerOptions
+    ) -> Result<Vec<u8>, MemoryPackError> {
+        TLS_SCRATCH.with(|slot| {
+            let Some(mut guard) = ScratchWriterGuard::acquire(slot, *options) else {
+                return Self::serialize_allocating(value, options);
+            };
+
+            value.serialize(&mut guard.writer)?;
+
+            Ok(guard.writer.as_bytes().to_vec())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn serialize_allocating<T: MemoryPackSerialize>(
+        value: &T,
+        options: &MemoryPackSerializerOptions
+    ) -> Result<Vec<u8>, MemoryPackError> {
+        let hint = value.serialized_size_hint();
+        let capacity = if hint == 0 {
+            DEFAULT_BUFFER_CAPACITY
+        } else if options.string_encoding == StringEncoding::Utf16 {
+            hint.max(DEFAULT_BUFFER_CAPACITY)
+        } else {
+            hint
+        };
+
+        let mut writer = MemoryPackWriter::with_capacity_and_options(capacity, *options);
+
+        value.serialize(&mut writer)?;
+
+        Ok(writer.into_bytes())
+    }
+}
+
+impl<'a> ScratchWriterGuard<'a> {
+    #[inline]
+    fn acquire(slot: &'a RefCell<Vec<u8>>, options: MemoryPackSerializerOptions) -> Option<Self> {
+        let mut buf = mem::take(&mut *slot.try_borrow_mut().ok()?);
+        buf.clear();
+        let mut writer = MemoryPackWriter::with_capacity_and_options(0, options);
+        writer.buffer = buf;
+
+        Some(Self { slot, writer })
+    }
+}
+
+impl Drop for ScratchWriterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let mut buf = mem::take(&mut self.writer.buffer);
+
+        if buf.capacity() > MAX_TLS_SCRATCH_CAPACITY {
+            return;
+        }
+
+        buf.clear();
+
+        if let Ok(mut cell) = self.slot.try_borrow_mut() {
+            *cell = buf;
+        }
     }
 }
