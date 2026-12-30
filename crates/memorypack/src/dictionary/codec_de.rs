@@ -1,19 +1,11 @@
 use std::hash::{BuildHasher, Hash};
 use std::{mem, ptr};
 
-use super::map::{
-    Dictionary,
-    bcap,
-    buckets_mut_ptr,
-    entries_mut_ptr,
-    entries_ptr,
-    insert_preallocated,
-    set_len
-};
-use super::table::{Entry, IndexWidth, MAX_CAP, entry_layout_packed};
+use super::map::{self, Dictionary};
+use super::table::{self, Entry, IndexWidth, MAX_CAP};
 use crate::error::MemoryPackError;
-use crate::io::helpers::{de_fixed_size, de_is_unmanaged_le, de_is_utf8_string};
-use crate::reader::{MemoryPackReader, err_eof};
+use crate::io::{collection, helpers};
+use crate::reader::MemoryPackReader;
 use crate::serialization::format::{COLLECTION_HEADER_SIZE, NULL_COLLECTION_LENGTH};
 use crate::traits::MemoryPackDeserialize;
 
@@ -32,18 +24,22 @@ where
         reader: &mut MemoryPackReader<'_>,
         count: usize
     ) -> Result<Self, MemoryPackError> {
-        let total = count.checked_mul(mem::size_of::<Entry<K, V>>()).ok_or_else(err_eof)?;
-        let src = reader.read_ptr(total)?;
+        let total = count.checked_mul(size_of::<Entry<K, V>>()).ok_or_else(helpers::err_eof)?;
+        let bytes = reader.read_bytes(total)?;
         let mut dict = Self::with_capacity_and_hasher(count, S::default());
 
         // SAFETY: `Entry<K, V>` matches LE wire layout and `dict` has `count`
         // entry slots.
         unsafe {
             if total > 0 {
-                ptr::copy_nonoverlapping(src, entries_mut_ptr(&dict).cast::<u8>(), total);
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    map::entries_mut_ptr(&dict).cast::<u8>(),
+                    total
+                );
             }
 
-            set_len(&mut dict, count as u32);
+            map::set_len(&mut dict, count as u32);
             dict.index_bulk_entries(count);
         }
 
@@ -70,12 +66,12 @@ where
     /// `0..count` live.
     #[inline(always)]
     unsafe fn index_bulk_typed<B: BucketSlot>(&mut self, count: usize) {
-        let mask = bcap(self) - 1;
+        let mask = map::bcap(self) - 1;
+
         // SAFETY: `self.capacity() >= count` and bucket pointer is aligned for
         // `B`.
-
         unsafe {
-            let (eptr, bptr) = (entries_ptr(self), buckets_mut_ptr(self).cast::<B>());
+            let (eptr, bptr) = (map::entries_ptr(self), map::buckets_mut_ptr(self).cast::<B>());
 
             for idx in 0..count {
                 let key = &(*eptr.add(idx)).key;
@@ -95,7 +91,7 @@ where
     }
 
     /// # Safety
-    /// `Entry<K, V>` must have `!needs_drop()` and `0..total_count` must be
+    /// `Entry<K, V>` must have `!needs_drop()` and `0..total` must be
     /// initialized.
     #[cold]
     #[inline(never)]
@@ -103,9 +99,8 @@ where
         // SAFETY: `Entry<K, V>` is `!needs_drop()` and `0..total` were
         // bulk-copied.
         unsafe {
-            let eptr = entries_mut_ptr(self);
+            let eptr = map::entries_mut_ptr(self);
             let dup_val = ptr::read(&raw const (*eptr.add(first)).value);
-
             ptr::write(&raw mut (*eptr.add(existing)).value, dup_val);
 
             let mut write_pos = first;
@@ -116,7 +111,7 @@ where
                 }
             }
 
-            set_len(self, write_pos as u32);
+            map::set_len(self, write_pos as u32);
         }
     }
 
@@ -124,13 +119,13 @@ where
     /// `write_pos < self.capacity()` and `self.capacity() > 0`.
     #[inline(always)]
     unsafe fn place_bulk_entry(&mut self, entry: Entry<K, V>, write_pos: usize) -> bool {
-        let mask = bcap(self) - 1;
+        let mask = map::bcap(self) - 1;
         let width = IndexWidth::for_cap(self.capacity() as u32);
         let mut slot = (self.hasher().hash_one(&entry.key) as usize) & mask;
 
         // SAFETY: `self.capacity() > 0` and all bucket indices `< write_pos`.
         unsafe {
-            let (bptr, eptr) = (buckets_mut_ptr(self), entries_mut_ptr(self));
+            let (bptr, eptr) = (map::buckets_mut_ptr(self), map::entries_mut_ptr(self));
 
             while let Some(idx) = width.read_bucket(bptr, slot).checked_sub(1) {
                 let existing = &mut *eptr.add(idx);
@@ -166,15 +161,17 @@ where
             return Ok(Self::default());
         };
 
-        if entry_is_deser_wire_compat::<K, V>() && mem::size_of::<Entry<K, V>>() > 0 {
+        if is_wire_compat::<K, V>() && size_of::<Entry<K, V>>() > 0 {
             return Self::deserialize_bulk_unmanaged(reader, capacity);
         }
 
-        if let (Some(key_size), Some(val_size)) = (de_fixed_size::<K>(), de_fixed_size::<V>()) {
+        if let (Some(key_size), Some(val_size)) =
+            (helpers::de_fixed_size::<K>(), helpers::de_fixed_size::<V>())
+        {
             return Self::deserialize_fixed(reader, capacity, (key_size, val_size));
         }
 
-        if de_is_utf8_string::<K>() && de_is_utf8_string::<V>() {
+        if helpers::de_is_utf8_string::<K>() && helpers::de_is_utf8_string::<V>() {
             return Self::deserialize_utf8_strings(reader, capacity);
         }
 
@@ -188,63 +185,47 @@ where
         (key_size, val_size): (usize, usize)
     ) -> Result<Self, MemoryPackError> {
         let stride = key_size + val_size;
-        let total = capacity.checked_mul(stride).ok_or_else(err_eof)?;
-        let src = reader.read_ptr(total)?;
+        let total = capacity.checked_mul(stride).ok_or_else(helpers::err_eof)?;
+        let bytes = reader.read_bytes(total)?;
         let mut dict = Self::with_capacity_and_hasher(capacity, S::default());
 
-        // SAFETY: `src` points to `total == capacity * stride` readable bytes.
-        unsafe {
-            if stride > 0 {
-                dict.read_fixed_range(src, src.add(total), (key_size, stride))?;
-            } else {
-                dict.read_zst_entries(src, capacity)?;
-            }
+        if stride > 0 {
+            dict.read_fixed_chunks(bytes, key_size, stride)?;
+        } else {
+            dict.read_zst_entries(bytes.as_ptr(), capacity)?;
         }
 
         Ok(dict)
     }
 
-    /// # Safety
-    /// `src..end` must be readable and its byte length must be a multiple of
-    /// `stride > 0`.
     #[inline(always)]
-    unsafe fn read_fixed_range(
+    fn read_fixed_chunks(
         &mut self,
-        mut src: *const u8,
-        end: *const u8,
-        (key_size, stride): (usize, usize)
+        bytes: &[u8],
+        key_size: usize,
+        stride: usize
     ) -> Result<(), MemoryPackError> {
-        while src != end {
-            // SAFETY: `src < end` and `end - src` is a positive multiple of
-            // `stride`.
-
+        for chunk in bytes.chunks_exact(stride) {
+            // SAFETY: `chunk.len() == stride == key_size + V::FIXED_SIZE`.
             let (key, value) = unsafe {
-                (K::read_fixed_unchecked(src)?, V::read_fixed_unchecked(src.add(key_size))?)
+                (
+                    K::read_fixed_unchecked(chunk.as_ptr())?,
+                    V::read_fixed_unchecked(chunk.as_ptr().add(key_size))?
+                )
             };
-
-            insert_preallocated(self, key, value);
-
-            // SAFETY: advancing within `src..end`.
-            src = unsafe { src.add(stride) };
+            map::insert_preallocated(self, key, value);
         }
 
         Ok(())
     }
 
-    /// # Safety
-    /// `K` and `V` must be zero-sized fixed types and `self` must have capacity
-    /// for `capacity`.
     #[inline(always)]
-    unsafe fn read_zst_entries(
-        &mut self,
-        src: *const u8,
-        capacity: usize
-    ) -> Result<(), MemoryPackError> {
+    fn read_zst_entries(&mut self, src: *const u8, capacity: usize) -> Result<(), MemoryPackError> {
         for _ in 0..capacity {
             // SAFETY: zero-sized fixed types read zero bytes from `src`.
             let (key, value) =
                 unsafe { (K::read_fixed_unchecked(src)?, V::read_fixed_unchecked(src)?) };
-            insert_preallocated(self, key, value);
+            map::insert_preallocated(self, key, value);
         }
 
         Ok(())
@@ -255,42 +236,24 @@ where
         reader: &mut MemoryPackReader<'de>,
         capacity: usize
     ) -> Result<Self, MemoryPackError> {
-        let min_bytes = capacity.checked_mul(8).ok_or_else(err_eof)?;
+        collection::check_collection_bytes(reader, capacity, 8)?;
+        let mut dict = Self::with_capacity_and_hasher(capacity, S::default());
+        let (mut cursor, end) = (reader.as_ptr(), reader.end_ptr());
 
-        if reader.remaining_len() < min_bytes {
-            return Err(err_eof());
+        for _ in 0..capacity {
+            // SAFETY: `cursor <= end` and `K`, `V` are UTF-8 string types.
+            let (key, value) = unsafe {
+                (K::read_string_cursor(&mut cursor, end)?, V::read_string_cursor(&mut cursor, end)?)
+            };
+            map::insert_preallocated(&mut dict, key, value);
         }
 
-        let mut dict = Self::with_capacity_and_hasher(capacity, S::default());
-        dict.read_utf8_string_entries(reader, capacity)?;
+        // SAFETY: `cursor` stayed within `[reader.as_ptr(), end]`.
+        unsafe {
+            reader.set_ptr(cursor);
+        }
 
         Ok(dict)
-    }
-
-    #[inline(always)]
-    fn read_utf8_string_entries(
-        &mut self,
-        reader: &mut MemoryPackReader<'de>,
-        capacity: usize
-    ) -> Result<(), MemoryPackError> {
-        let start = reader.as_ptr();
-        let mut cursor = start;
-
-        // SAFETY: `start..end` bounds remaining input; `K` and `V` are UTF-8
-        // string types.
-        unsafe {
-            let end = start.add(reader.remaining_len());
-
-            for _ in 0..capacity {
-                let key = K::read_string_cursor(&mut cursor, end)?;
-                let value = V::read_string_cursor(&mut cursor, end)?;
-                insert_preallocated(self, key, value);
-            }
-
-            reader.advance_unchecked(cursor.offset_from_unsigned(start));
-        }
-
-        Ok(())
     }
 
     #[inline(always)]
@@ -298,19 +261,13 @@ where
         reader: &mut MemoryPackReader<'de>,
         capacity: usize
     ) -> Result<Self, MemoryPackError> {
-        let min_entry = K::MIN_WIRE_SIZE + V::MIN_WIRE_SIZE;
-        let min_bytes = capacity.checked_mul(min_entry).ok_or_else(err_eof)?;
-
-        if reader.remaining_len() < min_bytes {
-            return Err(err_eof());
-        }
-
+        collection::check_collection_bytes(reader, capacity, K::MIN_WIRE_SIZE + V::MIN_WIRE_SIZE)?;
         let mut dict = Self::with_capacity_and_hasher(capacity, S::default());
 
         for _ in 0..capacity {
             let key = K::deserialize(reader)?;
             let value = V::deserialize(reader)?;
-            insert_preallocated(&mut dict, key, value);
+            map::insert_preallocated(&mut dict, key, value);
         }
 
         Ok(dict)
@@ -364,6 +321,7 @@ where
         if count == NULL_COLLECTION_LENGTH {
             return Ok(None);
         }
+
         Self::deserialize_with_count(reader, count).map(Some)
     }
 }
@@ -373,19 +331,16 @@ const fn validate_size(size: i32) -> Result<Option<usize>, MemoryPackError> {
     match size {
         NULL_COLLECTION_LENGTH | 0 => Ok(None),
         neg if neg < 0 => Err(MemoryPackError::InvalidLength(neg)),
-        pos if (pos as usize) > MAX_CAP => Err(err_eof()),
+        pos if (pos as usize) > MAX_CAP => Err(helpers::err_eof()),
         pos => Ok(Some(pos as usize))
     }
 }
 
 #[inline(always)]
-const fn entry_is_deser_wire_compat<
-    'de,
-    K: MemoryPackDeserialize<'de>,
-    V: MemoryPackDeserialize<'de>
->() -> bool {
-    de_is_unmanaged_le::<K>()
-        && de_is_unmanaged_le::<V>()
-        && entry_layout_packed::<K, V>()
+const fn is_wire_compat<'de, K: MemoryPackDeserialize<'de>, V: MemoryPackDeserialize<'de>>() -> bool
+{
+    helpers::de_is_unmanaged_le::<K>()
+        && helpers::de_is_unmanaged_le::<V>()
+        && table::entry_layout_packed::<K, V>()
         && !mem::needs_drop::<Entry<K, V>>()
 }
