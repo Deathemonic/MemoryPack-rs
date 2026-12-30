@@ -1,7 +1,6 @@
-use std::alloc::{Layout, alloc};
-use std::{mem, ptr, slice};
+use std::ptr;
 
-use super::helpers::{err_eof, err_invalid_bool, oom};
+use super::helpers;
 use super::reader::MemoryPackReader;
 use super::unmanaged::MemoryPackUnmanaged;
 use crate::error::MemoryPackError;
@@ -37,33 +36,34 @@ impl MemoryPackReader<'_> {
         &mut self,
         count: usize
     ) -> Result<Vec<T>, MemoryPackError> {
-        if count == 0 {
-            return Ok(Vec::new());
+        let byte_count = count.checked_mul(size_of::<T>()).ok_or_else(helpers::err_eof)?;
+        let src = self.read_bytes(byte_count)?;
+        let mut out = Vec::<T>::with_capacity(count);
+
+        // SAFETY: unmanaged types have no padding and accept any bit pattern;
+        // `src` has `byte_count == count * size_of::<T>()` readable bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), byte_count);
+            out.set_len(count);
         }
 
-        let elem_size = size_of::<T>();
-
-        if elem_size == 0 {
-            // SAFETY: `T` is zero-sized and unmanaged (accepts any bit
-            // pattern).
-            return Ok(vec![unsafe { mem::zeroed() }; count]);
-        }
-
-        let byte_count = count.checked_mul(elem_size).ok_or_else(err_eof)?;
-        let src = self.read_ptr(byte_count)?;
-
-        // SAFETY: `src` has `byte_count` readable bytes and `byte_count ==
-        // count * size_of::<T>() > 0`.
-        Ok(unsafe { copy_unmanaged_vec(src, count, byte_count) })
+        Ok(out)
     }
 
     #[doc(hidden)]
     #[inline]
     pub fn read_bool_vec(&mut self, count: usize) -> Result<Vec<bool>, MemoryPackError> {
         let bytes = read_bool_bytes(self, count)?;
+        let mut out = Vec::<bool>::with_capacity(bytes.len());
 
-        // SAFETY: `read_bool_bytes` verified every byte is `0` or `1`.
-        Ok(unsafe { copy_bool_vec(bytes) })
+        // SAFETY: `read_bool_bytes` verified every byte is `0` or `1`, matching
+        // `bool`'s representation.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(bytes.len());
+        }
+
+        Ok(out)
     }
 
     #[inline(always)]
@@ -71,7 +71,7 @@ impl MemoryPackReader<'_> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            value => Err(err_invalid_bool(value))
+            value => Err(helpers::err_invalid_bool(value))
         }
     }
 
@@ -80,13 +80,7 @@ impl MemoryPackReader<'_> {
 
     #[inline(always)]
     pub fn read_char(&mut self) -> Result<char, MemoryPackError> {
-        let code_unit = self.read_u16()?;
-
-        if !(0xd800..=0xdfff).contains(&code_unit) {
-            return char::from_u32(u32::from(code_unit)).ok_or(MemoryPackError::InvalidCodePoint);
-        }
-
-        Err(MemoryPackError::SurrogateCodeUnit)
+        char::from_u32(u32::from(self.read_u16()?)).ok_or(MemoryPackError::SurrogateCodeUnit)
     }
 }
 
@@ -103,69 +97,19 @@ pub fn read_bool_bytes<'a>(
     count: usize
 ) -> Result<&'a [u8], MemoryPackError> {
     let avail = count.min(reader.remaining());
-
-    // SAFETY: `avail <= reader.remaining()`.
-    let bytes = unsafe { slice::from_raw_parts(reader.as_ptr(), avail) };
+    let bytes = &reader.as_slice()[..avail];
 
     if !are_valid_bools(bytes) {
         return fail_invalid_bool(reader, bytes);
     }
 
-    // SAFETY: `avail <= reader.remaining()`.
-    unsafe {
-        reader.advance_unchecked(avail);
-    }
+    reader.skip(avail)?;
 
     if avail != count {
-        return Err(err_eof());
+        return Err(helpers::err_eof());
     }
 
     Ok(bytes)
-}
-
-/// # Safety
-/// `src..src + byte_count` must be readable and `byte_count == count *
-/// size_of::<T>() > 0`.
-#[inline(always)]
-unsafe fn copy_unmanaged_vec<T: MemoryPackUnmanaged>(
-    src: *const u8,
-    count: usize,
-    byte_count: usize
-) -> Vec<T> {
-    // SAFETY: `byte_count` is a non-zero multiple of `size_of::<T>()` and `<=
-    // isize::MAX as usize`.
-    let layout = unsafe { Layout::from_size_align_unchecked(byte_count, align_of::<T>()) };
-
-    // SAFETY: `layout.size() > 0`.
-    let dst = unsafe { alloc(layout) };
-
-    if dst.is_null() {
-        oom(layout);
-    }
-
-    // SAFETY: unmanaged types have no padding and accept any bit pattern; `dst`
-    // is validly aligned.
-    unsafe {
-        ptr::copy_nonoverlapping(src, dst, byte_count);
-        Vec::from_raw_parts(dst.cast::<T>(), count, count)
-    }
-}
-
-/// # Safety
-/// Every byte in `bytes` must be `0` or `1`.
-#[inline(always)]
-unsafe fn copy_bool_vec(bytes: &[u8]) -> Vec<bool> {
-    let count = bytes.len();
-    let mut out = Vec::<bool>::with_capacity(count);
-
-    // SAFETY: every byte in `bytes` was verified to be 0 or 1, matching
-    // `bool`'s representation.
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), count);
-        out.set_len(count);
-    }
-
-    out
 }
 
 #[cold]
@@ -175,13 +119,9 @@ fn fail_invalid_bool<'a>(
     bytes: &[u8]
 ) -> Result<&'a [u8], MemoryPackError> {
     if let Some(index) = bytes.iter().position(|&byte| byte > 1) {
-        // SAFETY: `index + 1 <= bytes.len() <= reader.remaining()`.
-        unsafe {
-            reader.advance_unchecked(index + 1);
-        }
-
-        return Err(err_invalid_bool(bytes[index]));
+        let _ = reader.skip(index + 1);
+        return Err(helpers::err_invalid_bool(bytes[index]));
     }
 
-    Err(err_eof())
+    Err(helpers::err_eof())
 }

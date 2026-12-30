@@ -10,20 +10,9 @@ use hashbrown::HashSet as HashbrownHashSet;
 use rustc_hash::FxHashSet;
 
 use crate::error::MemoryPackError;
-use crate::io::collection::{
-    check_collection_bytes,
-    deserialize_nullable_collection,
-    validate_collection_length,
-    write_length
-};
-use crate::io::helpers::{
-    TrustedFastPath,
-    de_fixed_size,
-    ser_fixed_size,
-    ser_is_unmanaged_le,
-    ser_supports_direct_utf8
-};
-use crate::reader::{MemoryPackReader, err_eof};
+use crate::io::helpers::TrustedFastPath;
+use crate::io::{collection, helpers};
+use crate::reader::MemoryPackReader;
 use crate::serialization::format::{COLLECTION_HEADER_SIZE, NULL_COLLECTION_LENGTH};
 use crate::traits::{MemoryPackDeserialize, MemoryPackSerialize};
 use crate::writer::MemoryPackWriter;
@@ -35,12 +24,12 @@ macro_rules! seq_serialize_items {
         #[inline(always)]
         unsafe fn write_to_ptr_utf8(&self, dst: *mut u8) -> *mut u8 {
             // SAFETY: caller reserved `serialized_size_hint()` bytes at `dst`.
-            unsafe { write_iter_with_header_utf8(self.len(), self.iter(), dst) }
+            unsafe { write_iter_with_header(self.len(), self.iter(), dst) }
         }
 
         #[inline(always)]
         fn serialize(&self, writer: &mut MemoryPackWriter) -> Result<(), MemoryPackError> {
-            serialize_iter_with_header(self.len(), self.iter(), writer)
+            serialize_iter(self.len(), self.iter(), writer)
         }
     };
     (slice) => {
@@ -49,7 +38,7 @@ macro_rules! seq_serialize_items {
         #[inline(always)]
         unsafe fn write_to_ptr_utf8(&self, dst: *mut u8) -> *mut u8 {
             // SAFETY: caller reserved `serialized_size_hint()` bytes at `dst`.
-            unsafe { write_slice_with_header_utf8(self, dst) }
+            unsafe { write_slice_with_header(self, dst) }
         }
 
         #[inline(always)]
@@ -58,10 +47,10 @@ macro_rules! seq_serialize_items {
         }
     };
     (common) => {
-        const HAS_FAST_SIZE_HINT: bool = ser_fixed_size::<T>().is_some();
+        const HAS_FAST_SIZE_HINT: bool = helpers::ser_fixed_size::<T>().is_some();
         const NULLABLE_SUPPORTS_DIRECT_UTF8_WRITE: bool = Self::SUPPORTS_DIRECT_UTF8_WRITE;
         const NULLABLE_USES_COLLECTION_HEADER: bool = true;
-        const SUPPORTS_DIRECT_UTF8_WRITE: bool = ser_supports_direct_utf8::<T>();
+        const SUPPORTS_DIRECT_UTF8_WRITE: bool = helpers::ser_supports_direct_utf8::<T>();
         const TRUSTED_FAST_PATH: Option<TrustedFastPath> = T::TRUSTED_FAST_PATH;
 
         #[inline]
@@ -81,7 +70,7 @@ macro_rules! seq_serialize_items {
         }
 
         #[inline]
-        fn serialized_size_hint(&self) -> usize { size_hint_iter(self.len(), self.iter()) }
+        fn serialized_size_hint(&self) -> usize { size_hint(self.len(), self.iter()) }
     };
 }
 
@@ -97,7 +86,7 @@ macro_rules! impl_set {
 
             #[inline(always)]
             fn deserialize(reader: &mut MemoryPackReader<'de>) -> Result<Self, MemoryPackError> {
-                deserialize_seq_into(reader, $create, |set, item| {
+                deserialize_into(reader, $create, |set, item| {
                     set.insert(item);
                 })
             }
@@ -106,20 +95,11 @@ macro_rules! impl_set {
             fn deserialize_nullable(
                 reader: &mut MemoryPackReader<'de>
             ) -> Result<Option<Self>, MemoryPackError> {
-                deserialize_nullable_collection(reader)
+                collection::deserialize_nullable_collection(reader)
             }
         }
     };
 }
-
-impl_set!(HashSet, Self::with_capacity, Eq, Hash);
-impl_set!(BTreeSet, |_| Self::new(), Ord);
-#[cfg(feature = "hashbrown")]
-impl_set!(HashbrownHashSet, Self::with_capacity, Eq, Hash);
-#[cfg(feature = "ahash")]
-impl_set!(AHashSet, Self::with_capacity, Eq, Hash);
-#[cfg(feature = "fxhash")]
-impl_set!(FxHashSet, |n| Self::with_capacity_and_hasher(n, rustc_hash::FxBuildHasher), Eq, Hash);
 
 impl<T: MemoryPackSerialize> MemoryPackSerialize for Vec<T> {
     seq_serialize_items!(slice);
@@ -132,7 +112,7 @@ impl<'de, T: MemoryPackDeserialize<'de>> MemoryPackDeserialize<'de> for Vec<T> {
     #[inline(always)]
     fn deserialize(reader: &mut MemoryPackReader<'de>) -> Result<Self, MemoryPackError> {
         let size = reader.read_i32()?;
-        validate_collection_length(size)?
+        collection::validate_collection_length(size)?
             .map_or_else(|| Ok(Self::new()), |capacity| T::deserialize_many(reader, capacity))
     }
 
@@ -144,7 +124,8 @@ impl<'de, T: MemoryPackDeserialize<'de>> MemoryPackDeserialize<'de> for Vec<T> {
         if size == NULL_COLLECTION_LENGTH {
             return Ok(None);
         }
-        validate_collection_length(size)?.map_or_else(
+
+        collection::validate_collection_length(size)?.map_or_else(
             || Ok(Some(Self::new())),
             |capacity| T::deserialize_many(reader, capacity).map(Some)
         )
@@ -157,17 +138,18 @@ impl<T: MemoryPackSerialize> MemoryPackSerialize for VecDeque<T> {
     #[inline(always)]
     unsafe fn write_to_ptr_utf8(&self, dst: *mut u8) -> *mut u8 {
         let (front, back) = self.as_slices();
+
         // SAFETY: caller reserved `serialized_size_hint()` bytes at `dst`.
         unsafe {
-            dst.cast::<i32>().write_unaligned((self.len() as i32).to_le());
-            let after_front = write_slice_elements_utf8(front, dst.add(4));
-            write_slice_elements_utf8(back, after_front)
+            dst.cast::<[u8; 4]>().write((self.len() as i32).to_le_bytes());
+            let after_front = write_slice_elements(front, dst.add(4));
+            write_slice_elements(back, after_front)
         }
     }
 
     #[inline(always)]
     fn serialize(&self, writer: &mut MemoryPackWriter) -> Result<(), MemoryPackError> {
-        serialize_iter_with_header(self.len(), self.iter(), writer)
+        serialize_iter(self.len(), self.iter(), writer)
     }
 }
 
@@ -184,7 +166,7 @@ impl<'de, T: MemoryPackDeserialize<'de>> MemoryPackDeserialize<'de> for VecDeque
     fn deserialize_nullable(
         reader: &mut MemoryPackReader<'de>
     ) -> Result<Option<Self>, MemoryPackError> {
-        deserialize_nullable_collection(reader)
+        collection::deserialize_nullable_collection(reader)
     }
 }
 
@@ -198,14 +180,14 @@ impl<'de, T: MemoryPackDeserialize<'de>> MemoryPackDeserialize<'de> for LinkedLi
 
     #[inline(always)]
     fn deserialize(reader: &mut MemoryPackReader<'de>) -> Result<Self, MemoryPackError> {
-        deserialize_seq_into(reader, |_| Self::new(), Self::push_back)
+        deserialize_into(reader, |_| Self::new(), Self::push_back)
     }
 
     #[inline]
     fn deserialize_nullable(
         reader: &mut MemoryPackReader<'de>
     ) -> Result<Option<Self>, MemoryPackError> {
-        deserialize_nullable_collection(reader)
+        collection::deserialize_nullable_collection(reader)
     }
 }
 
@@ -220,7 +202,7 @@ impl<'de: 'value, 'value> MemoryPackDeserialize<'de> for &'value [u8] {
     #[inline]
     fn deserialize(reader: &mut MemoryPackReader<'de>) -> Result<Self, MemoryPackError> {
         let length = reader.read_i32()?;
-        let count = validate_collection_length(length)?.unwrap_or_default();
+        let count = collection::validate_collection_length(length)?.unwrap_or_default();
         reader.read_bytes(count)
     }
 
@@ -228,14 +210,26 @@ impl<'de: 'value, 'value> MemoryPackDeserialize<'de> for &'value [u8] {
     fn deserialize_nullable(
         reader: &mut MemoryPackReader<'de>
     ) -> Result<Option<Self>, MemoryPackError> {
-        deserialize_nullable_collection(reader)
+        collection::deserialize_nullable_collection(reader)
     }
 }
 
+impl_set!(HashSet, Self::with_capacity, Eq, Hash);
+impl_set!(BTreeSet, |_| Self::new(), Ord);
+#[cfg(feature = "hashbrown")]
+impl_set!(HashbrownHashSet, Self::with_capacity, Eq, Hash);
+#[cfg(feature = "ahash")]
+impl_set!(AHashSet, Self::with_capacity, Eq, Hash);
+#[cfg(feature = "fxhash")]
+impl_set!(FxHashSet, |n| Self::with_capacity_and_hasher(n, rustc_hash::FxBuildHasher), Eq, Hash);
+
+/// # Safety
+/// `dst` must be writable for all serialized elements of `values`.
 #[inline(always)]
-unsafe fn write_slice_elements_utf8<T: MemoryPackSerialize>(values: &[T], dst: *mut u8) -> *mut u8 {
-    if ser_is_unmanaged_le::<T>() {
+unsafe fn write_slice_elements<T: MemoryPackSerialize>(values: &[T], dst: *mut u8) -> *mut u8 {
+    if helpers::ser_is_unmanaged_le::<T>() {
         let byte_length = mem::size_of_val(values);
+
         // SAFETY: caller reserved `byte_length` bytes; unmanaged LE types match
         // wire layout.
         unsafe {
@@ -243,16 +237,19 @@ unsafe fn write_slice_elements_utf8<T: MemoryPackSerialize>(values: &[T], dst: *
             return dst.add(byte_length);
         }
     }
+
     // SAFETY: caller reserved enough bytes for `values`.
-    unsafe { write_iter_elements_utf8(values.iter(), dst) }
+    unsafe { write_iter_elements(values.iter(), dst) }
 }
 
+/// # Safety
+/// `cur` must be writable for all serialized elements in `iter`.
 #[inline(always)]
-unsafe fn write_iter_elements_utf8<'a, T: MemoryPackSerialize + 'a>(
+unsafe fn write_iter_elements<'a, T: MemoryPackSerialize + 'a>(
     iter: impl Iterator<Item = &'a T>,
     mut cur: *mut u8
 ) -> *mut u8 {
-    if let Some(elem_size) = ser_fixed_size::<T>() {
+    if let Some(elem_size) = helpers::ser_fixed_size::<T>() {
         for item in iter {
             // SAFETY: caller reserved `len * elem_size` bytes.
             unsafe {
@@ -272,45 +269,48 @@ unsafe fn write_iter_elements_utf8<'a, T: MemoryPackSerialize + 'a>(
     cur
 }
 
+/// # Safety
+/// `dst` must be writable for `4 + payload` bytes of `values`.
 #[inline(always)]
-unsafe fn write_slice_with_header_utf8<T: MemoryPackSerialize>(
-    values: &[T],
-    dst: *mut u8
-) -> *mut u8 {
-    // SAFETY: caller reserved 4 + payload bytes at `dst`.
+unsafe fn write_slice_with_header<T: MemoryPackSerialize>(values: &[T], dst: *mut u8) -> *mut u8 {
+    // SAFETY: caller reserved `4 + payload` bytes at `dst`.
     unsafe {
-        dst.cast::<i32>().write_unaligned((values.len() as i32).to_le());
-        write_slice_elements_utf8(values, dst.add(4))
+        dst.cast::<[u8; 4]>().write((values.len() as i32).to_le_bytes());
+        write_slice_elements(values, dst.add(4))
     }
 }
 
+/// # Safety
+/// `dst` must be writable for `4 + payload` bytes of `iter`.
 #[inline(always)]
-unsafe fn write_iter_with_header_utf8<'a, T: MemoryPackSerialize + 'a>(
+unsafe fn write_iter_with_header<'a, T: MemoryPackSerialize + 'a>(
     len: usize,
     iter: impl Iterator<Item = &'a T>,
     dst: *mut u8
 ) -> *mut u8 {
-    // SAFETY: caller reserved 4 + payload bytes at `dst`.
+    // SAFETY: caller reserved `4 + payload` bytes at `dst`.
     unsafe {
-        dst.cast::<i32>().write_unaligned((len as i32).to_le());
-        write_iter_elements_utf8(iter, dst.add(4))
+        dst.cast::<[u8; 4]>().write((len as i32).to_le_bytes());
+        write_iter_elements(iter, dst.add(4))
     }
 }
 
 #[inline]
-fn serialize_iter_with_header<'a, T: MemoryPackSerialize + 'a>(
+fn serialize_iter<'a, T: MemoryPackSerialize + 'a>(
     len: usize,
     iter: impl Iterator<Item = &'a T>,
     writer: &mut MemoryPackWriter
 ) -> Result<(), MemoryPackError> {
-    if let Some(elem_size) = ser_fixed_size::<T>() {
+    if let Some(elem_size) = helpers::ser_fixed_size::<T>() {
         let total = COLLECTION_HEADER_SIZE + len * elem_size;
         let dst = writer.reserve_uninit(total);
+
         // SAFETY: `total` bytes reserved at `dst`.
         unsafe {
-            write_iter_with_header_utf8(len, iter, dst);
+            write_iter_with_header(len, iter, dst);
             writer.advance_len(total);
         }
+
         return Ok(());
     }
 
@@ -323,7 +323,7 @@ fn serialize_iter_dynamic<'a, T: MemoryPackSerialize + 'a>(
     iter: impl Iterator<Item = &'a T>,
     writer: &mut MemoryPackWriter
 ) -> Result<(), MemoryPackError> {
-    write_length(writer, len)?;
+    collection::write_length(writer, len)?;
 
     for item in iter {
         item.serialize(writer)?;
@@ -333,11 +333,11 @@ fn serialize_iter_dynamic<'a, T: MemoryPackSerialize + 'a>(
 }
 
 #[inline]
-fn size_hint_iter<'a, T: MemoryPackSerialize + 'a>(
+fn size_hint<'a, T: MemoryPackSerialize + 'a>(
     len: usize,
     iter: impl Iterator<Item = &'a T>
 ) -> usize {
-    if let Some(elem_size) = ser_fixed_size::<T>() {
+    if let Some(elem_size) = helpers::ser_fixed_size::<T>() {
         return COLLECTION_HEADER_SIZE + len * elem_size;
     }
 
@@ -345,88 +345,58 @@ fn size_hint_iter<'a, T: MemoryPackSerialize + 'a>(
 }
 
 #[inline]
-fn deserialize_seq_into<'de, T: MemoryPackDeserialize<'de>, C>(
+fn deserialize_into<'de, T: MemoryPackDeserialize<'de>, C>(
     reader: &mut MemoryPackReader<'de>,
     with_capacity: impl FnOnce(usize) -> C,
     insert: impl FnMut(&mut C, T)
 ) -> Result<C, MemoryPackError> {
     let size = reader.read_i32()?;
-    let Some(capacity) = validate_collection_length(size)? else {
+    let Some(capacity) = collection::validate_collection_length(size)? else {
         return Ok(with_capacity(0));
     };
 
-    if de_fixed_size::<T>().is_some() {
-        return deserialize_seq_fixed(reader, capacity, (with_capacity, insert));
+    if helpers::de_fixed_size::<T>().is_some() {
+        return deserialize_fixed(reader, capacity, (with_capacity, insert));
     }
 
-    deserialize_seq_dynamic(reader, capacity, (with_capacity, insert))
+    deserialize_dynamic(reader, capacity, (with_capacity, insert))
 }
 
 #[inline(always)]
-fn deserialize_seq_fixed<'de, T: MemoryPackDeserialize<'de>, C>(
+fn deserialize_fixed<'de, T: MemoryPackDeserialize<'de>, C>(
     reader: &mut MemoryPackReader<'de>,
     capacity: usize,
     (with_capacity, mut insert): (impl FnOnce(usize) -> C, impl FnMut(&mut C, T))
 ) -> Result<C, MemoryPackError> {
     let elem_size = T::FIXED_SIZE.unwrap_or(0);
-    let total = capacity.checked_mul(elem_size).ok_or_else(err_eof)?;
-    let src = reader.read_ptr(total)?;
+    let total = capacity.checked_mul(elem_size).ok_or_else(helpers::err_eof)?;
+    let bytes = reader.read_bytes(total)?;
     let mut out = with_capacity(if elem_size == 0 { 0 } else { capacity });
-    // SAFETY: `src` has `total == capacity * elem_size` readable bytes.
-    unsafe {
-        read_seq_fixed_items(src, (elem_size, capacity), (&mut out, &mut insert))?;
+
+    if elem_size == 0 {
+        for _ in 0..capacity {
+            // SAFETY: zero-sized fixed type reads 0 bytes.
+            insert(&mut out, unsafe { T::read_fixed_unchecked(bytes.as_ptr())? });
+        }
+
+        return Ok(out);
+    }
+
+    for chunk in bytes.chunks_exact(elem_size) {
+        // SAFETY: `chunk.len() == elem_size`.
+        insert(&mut out, unsafe { T::read_fixed_unchecked(chunk.as_ptr())? });
     }
 
     Ok(out)
 }
 
 #[inline(always)]
-unsafe fn read_seq_fixed_items<'de, T: MemoryPackDeserialize<'de>, C>(
-    src: *const u8,
-    (elem_size, capacity): (usize, usize),
-    (out, insert): (&mut C, &mut impl FnMut(&mut C, T))
-) -> Result<(), MemoryPackError> {
-    if elem_size == 0 {
-        for _ in 0..capacity {
-            // SAFETY: zero-sized fixed type reads 0 bytes.
-            insert(out, unsafe { T::read_fixed_unchecked(src)? });
-        }
-
-        return Ok(());
-    }
-    // SAFETY: `capacity * elem_size` readable bytes at `src`.
-    unsafe { read_seq_fixed_range(src, src.add(capacity * elem_size), (out, insert)) }
-}
-
-#[inline(always)]
-unsafe fn read_seq_fixed_range<'de, T: MemoryPackDeserialize<'de>, C>(
-    mut src: *const u8,
-    end: *const u8,
-    (out, insert): (&mut C, &mut impl FnMut(&mut C, T))
-) -> Result<(), MemoryPackError> {
-    let elem_size = T::FIXED_SIZE.unwrap_or(1);
-    while src != end {
-        // SAFETY: `src < end` and `end - src` is a positive multiple of
-        // `elem_size`.
-        insert(out, unsafe { T::read_fixed_unchecked(src)? });
-        // SAFETY: advancing within `[src, end]`.
-        src = unsafe { src.add(elem_size) };
-    }
-
-    Ok(())
-}
-
-#[inline(always)]
-fn deserialize_seq_dynamic<'de, T: MemoryPackDeserialize<'de>, C, F, I>(
+fn deserialize_dynamic<'de, T: MemoryPackDeserialize<'de>, C>(
     reader: &mut MemoryPackReader<'de>,
     capacity: usize,
-    (with_capacity, mut insert): (F, I)
-) -> Result<C, MemoryPackError>
-where
-    F: FnOnce(usize) -> C,
-    I: FnMut(&mut C, T)
-{
-    check_collection_bytes(reader, capacity, T::MIN_WIRE_SIZE)?;
+    (with_capacity, mut insert): (impl FnOnce(usize) -> C, impl FnMut(&mut C, T))
+) -> Result<C, MemoryPackError> {
+    collection::check_collection_bytes(reader, capacity, T::MIN_WIRE_SIZE)?;
     let mut out = with_capacity(if T::MIN_WIRE_SIZE == 0 { 0 } else { capacity });
 
     for _ in 0..capacity {

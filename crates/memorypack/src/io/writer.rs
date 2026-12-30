@@ -1,10 +1,10 @@
-use std::{mem, ptr};
+use std::mem::MaybeUninit;
+use std::{mem, ptr, slice};
 
 use simd_utf16_len::utf16_len;
 
-use super::ascii::{copy_and_check_ascii, utf16_len_cold};
-use super::helpers::{ser_fixed_size, ser_supports_direct_utf8};
 use super::unmanaged::MemoryPackUnmanaged;
+use super::{ascii, helpers};
 use crate::error::MemoryPackError;
 use crate::options::{MemoryPackSerializerOptions, StringEncoding};
 use crate::serialization::format::{
@@ -32,12 +32,7 @@ macro_rules! write_le_ints {
         $(
             #[inline(always)]
             pub fn $name(&mut self, value: $ty) -> Result<(), MemoryPackError> {
-                let dst = self.reserve_uninit(size_of::<$ty>());
-                // SAFETY: `size_of::<$ty>()` bytes are reserved at `dst`.
-                unsafe {
-                    dst.cast::<$ty>().write_unaligned(value.to_le());
-                    self.advance_len(size_of::<$ty>());
-                }
+                self.write_array(value.to_le_bytes());
                 Ok(())
             }
         )+
@@ -134,12 +129,12 @@ impl MemoryPackWriter {
         tag: u8,
         inner: &T
     ) -> Result<(), MemoryPackError> {
-        if let Some(size) = ser_fixed_size::<T>() {
+        if let Some(size) = helpers::ser_fixed_size::<T>() {
             self.write_union_fixed(tag, inner, size);
             return Ok(());
         }
 
-        if ser_supports_direct_utf8::<T>() && T::HAS_FAST_SIZE_HINT && self.is_utf8() {
+        if helpers::ser_supports_direct_utf8::<T>() && T::HAS_FAST_SIZE_HINT && self.is_utf8() {
             self.write_union_direct_utf8(tag, inner);
             return Ok(());
         }
@@ -159,16 +154,20 @@ impl MemoryPackWriter {
 
         if len == 0 {
             // SAFETY: caller reserved at least 4 bytes for empty string.
-            return unsafe { write_empty_utf8(dst) };
+            unsafe {
+                dst.cast::<[u8; 4]>().write([0; 4]);
+                return dst.add(4);
+            }
         }
-        // SAFETY: `len >= 1` and caller reserved at least `8 + len`
-        // non-overlapping bytes.
+
+        // SAFETY: `len >= 1` and caller reserved `8 + len` non-overlapping
+        // bytes.
         unsafe {
             match len {
-                1..=3 => write_utf8_len_1_to_3(dst, value),
-                4..=7 => write_utf8_len_4_to_7(dst, value),
-                8..=16 => write_utf8_len_8_to_16(dst, value),
-                _ => write_utf8_len_long(dst, value)
+                1..=3 => write_short_1_3(dst, value),
+                4..=7 => write_short_4_7(dst, value),
+                8..=16 => write_short_8_16(dst, value),
+                _ => write_long(dst, value)
             }
         }
     }
@@ -178,6 +177,7 @@ impl MemoryPackWriter {
     pub fn write_unmanaged_slice<T: MemoryPackUnmanaged>(&mut self, values: &[T]) {
         let byte_length = mem::size_of_val(values);
         let dst = self.reserve_uninit(byte_length);
+
         // SAFETY: unmanaged types contain initialized bytes without padding.
         unsafe {
             ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst, byte_length);
@@ -191,10 +191,11 @@ impl MemoryPackWriter {
         let byte_length = mem::size_of_val(values);
         let total = 4 + byte_length;
         let dst = self.reserve_uninit(total);
+
         // SAFETY: `dst` has `total` bytes reserved; unmanaged types have no
         // padding.
         unsafe {
-            dst.cast::<i32>().write_unaligned((values.len() as i32).to_le());
+            dst.cast::<[u8; 4]>().write((values.len() as i32).to_le_bytes());
             ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.add(4), byte_length);
             self.advance_len(total);
         }
@@ -213,12 +214,14 @@ impl MemoryPackWriter {
         if !self.is_utf8() {
             return self.write_utf16_string(value);
         }
+
         if value.is_empty() {
             return self.write_i32(0);
         }
 
         let needed = UTF8_STRING_HEADER_SIZE + value.len();
         let dst = self.reserve_uninit(needed);
+
         // SAFETY: `needed == 8 + value.len()` bytes are reserved at `dst`.
         unsafe {
             Self::write_utf8_string_unchecked(dst, value);
@@ -238,13 +241,7 @@ impl MemoryPackWriter {
 
     #[inline(always)]
     pub fn write_u8(&mut self, value: u8) -> Result<(), MemoryPackError> {
-        let dst = self.reserve_uninit(1);
-        // SAFETY: 1 byte reserved at `dst`.
-        unsafe {
-            *dst = value;
-            self.advance_len(1);
-        }
-
+        self.write_array([value]);
         Ok(())
     }
 
@@ -304,8 +301,20 @@ impl MemoryPackWriter {
     }
 
     #[inline(always)]
+    fn write_array<const N: usize>(&mut self, bytes: [u8; N]) {
+        let dst = self.reserve_uninit(N);
+
+        // SAFETY: `N` bytes are reserved at `dst`.
+        unsafe {
+            dst.cast::<[u8; N]>().write(bytes);
+            self.advance_len(N);
+        }
+    }
+
+    #[inline(always)]
     fn write_union_fixed<T: MemoryPackSerialize>(&mut self, tag: u8, inner: &T, size: usize) {
         let dst = self.reserve_uninit(1 + size);
+
         // SAFETY: `1 + size` bytes reserved at `dst`.
         unsafe {
             *dst = tag;
@@ -318,6 +327,7 @@ impl MemoryPackWriter {
     fn write_union_direct_utf8<T: MemoryPackSerialize>(&mut self, tag: u8, inner: &T) {
         let total = 1 + inner.serialized_size_hint();
         let dst = self.reserve_uninit(total);
+
         // SAFETY: `total` bytes reserved at `dst`.
         unsafe {
             *dst = tag;
@@ -333,29 +343,20 @@ impl MemoryPackWriter {
             return self.write_i32(0);
         }
 
-        let start = self.buffer.len();
-        let dst = self.reserve_uninit(4 + value.len() * 2);
-        // SAFETY: `4 + value.len() * 2` bytes are reserved at `dst`.
-        let units = unsafe { write_utf16_units(dst.add(4), value) };
-        // SAFETY: `dst` has `4 + units * 2` initialized bytes starting at
-        // `start`.
-        unsafe {
-            dst.cast::<i32>().write_unaligned((units as i32).to_le());
-            self.buffer.set_len(start + 4 + units * 2);
+        let header_offset = self.buffer.len();
+        self.buffer.reserve(4 + value.len() * 2);
+        self.buffer.extend_from_slice(&[0_u8; 4]);
+
+        let mut units = 0_i32;
+
+        for unit in value.encode_utf16() {
+            self.buffer.extend_from_slice(&unit.to_le_bytes());
+            units += 1;
         }
 
-        Ok(())
-    }
-}
+        self.buffer[header_offset..header_offset + 4].copy_from_slice(&units.to_le_bytes());
 
-/// # Safety
-/// `dst` must be writable for at least 4 bytes.
-#[inline(always)]
-const unsafe fn write_empty_utf8(dst: *mut u8) -> *mut u8 {
-    // SAFETY: caller reserved at least 4 bytes at `dst`.
-    unsafe {
-        dst.cast::<i32>().write_unaligned(0_i32.to_le());
-        dst.add(4)
+        Ok(())
     }
 }
 
@@ -363,17 +364,18 @@ const unsafe fn write_empty_utf8(dst: *mut u8) -> *mut u8 {
 /// `1 <= value.len() <= 3` and `dst` must be writable for `8 + value.len()`
 /// non-overlapping bytes.
 #[inline(always)]
-unsafe fn write_utf8_len_1_to_3(dst: *mut u8, value: &str) -> *mut u8 {
+unsafe fn write_short_1_3(dst: *mut u8, value: &str) -> *mut u8 {
     let (src, len) = (value.as_ptr(), value.len());
-    // SAFETY: `len` is 1..=3 and caller reserved at least `8 + len` bytes.
+
+    // SAFETY: `len` is 1..=3 and caller reserved `8 + len` bytes.
     unsafe {
         let (b0, b1, b2) = (*src, *src.add(len >> 1), *src.add(len - 1));
 
         if (b0 | b1 | b2) >= 0x80 {
-            return write_non_ascii_utf8_unchecked(dst, value);
+            return write_non_ascii(dst, value);
         }
 
-        write_utf8_header(dst, len, len);
+        write_header(dst, len, len);
         let payload = dst.add(8);
         *payload = b0;
         *payload.add(len >> 1) = b1;
@@ -387,18 +389,19 @@ unsafe fn write_utf8_len_1_to_3(dst: *mut u8, value: &str) -> *mut u8 {
 /// `4 <= value.len() <= 7` and `dst` must be writable for `8 + value.len()`
 /// non-overlapping bytes.
 #[inline(always)]
-unsafe fn write_utf8_len_4_to_7(dst: *mut u8, value: &str) -> *mut u8 {
+unsafe fn write_short_4_7(dst: *mut u8, value: &str) -> *mut u8 {
     let (src, len) = (value.as_ptr(), value.len());
-    // SAFETY: `len` is 4..=7 and caller reserved at least `8 + len` bytes.
+
+    // SAFETY: `len` is 4..=7 and caller reserved `8 + len` bytes.
     unsafe {
         let first = src.cast::<u32>().read_unaligned();
         let last = src.add(len - 4).cast::<u32>().read_unaligned();
 
         if ((first | last) & 0x8080_8080) != 0 {
-            return write_non_ascii_utf8_unchecked(dst, value);
+            return write_non_ascii(dst, value);
         }
 
-        write_utf8_header(dst, len, len);
+        write_header(dst, len, len);
         let payload = dst.add(8);
         payload.cast::<u32>().write_unaligned(first);
         payload.add(len - 4).cast::<u32>().write_unaligned(last);
@@ -411,18 +414,19 @@ unsafe fn write_utf8_len_4_to_7(dst: *mut u8, value: &str) -> *mut u8 {
 /// `8 <= value.len() <= 16` and `dst` must be writable for `8 + value.len()`
 /// non-overlapping bytes.
 #[inline(always)]
-unsafe fn write_utf8_len_8_to_16(dst: *mut u8, value: &str) -> *mut u8 {
+unsafe fn write_short_8_16(dst: *mut u8, value: &str) -> *mut u8 {
     let (src, len) = (value.as_ptr(), value.len());
-    // SAFETY: `len` is 8..=16 and caller reserved at least `8 + len` bytes.
+
+    // SAFETY: `len` is 8..=16 and caller reserved `8 + len` bytes.
     unsafe {
         let first = src.cast::<u64>().read_unaligned();
         let last = src.add(len - 8).cast::<u64>().read_unaligned();
 
         if ((first | last) & 0x8080_8080_8080_8080) != 0 {
-            return write_non_ascii_utf8_unchecked(dst, value);
+            return write_non_ascii(dst, value);
         }
 
-        write_utf8_header(dst, len, len);
+        write_header(dst, len, len);
         let payload = dst.add(8);
         payload.cast::<u64>().write_unaligned(first);
         payload.add(len - 8).cast::<u64>().write_unaligned(last);
@@ -435,19 +439,21 @@ unsafe fn write_utf8_len_8_to_16(dst: *mut u8, value: &str) -> *mut u8 {
 /// `value.len() > 16` and `dst` must be writable for `8 + value.len()`
 /// non-overlapping bytes.
 #[inline(always)]
-unsafe fn write_utf8_len_long(dst: *mut u8, value: &str) -> *mut u8 {
+unsafe fn write_long(dst: *mut u8, value: &str) -> *mut u8 {
     let len = value.len();
-    // SAFETY: caller reserved at least `8 + len` non-overlapping bytes at
-    // `dst`.
+
+    // SAFETY: caller reserved `8 + len` non-overlapping bytes at `dst`.
     unsafe {
         let payload = dst.add(8);
+        let out = slice::from_raw_parts_mut(payload.cast::<MaybeUninit<u8>>(), len);
 
-        let utf16_length = if copy_and_check_ascii(value.as_ptr(), payload, len) {
+        let utf16_length = if ascii::copy_ascii_slice(value.as_bytes(), out) {
             len
         } else {
-            utf16_len_cold(value, 0)
+            ascii::utf16_len_cold(value, 0)
         };
-        write_utf8_header(dst, len, utf16_length);
+
+        write_header(dst, len, utf16_length);
 
         payload.add(len)
     }
@@ -456,20 +462,12 @@ unsafe fn write_utf8_len_long(dst: *mut u8, value: &str) -> *mut u8 {
 /// # Safety
 /// `dst` must be writable for at least 8 bytes.
 #[inline(always)]
-const unsafe fn write_utf8_header(dst: *mut u8, byte_len: usize, utf16_len: usize) {
-    #[cfg(target_endian = "little")]
-    // SAFETY: caller reserved at least 8 bytes at `dst`.
-    unsafe {
-        let negated = !(byte_len as u32);
-        let packed = ((utf16_len as u64) << 32) | negated as u64;
-        dst.cast::<u64>().write_unaligned(packed);
-    }
+const unsafe fn write_header(dst: *mut u8, byte_len: usize, utf16_len: usize) {
+    let packed = ((utf16_len as u64) << 32) | (!(byte_len as u32) as u64);
 
-    #[cfg(not(target_endian = "little"))]
     // SAFETY: caller reserved at least 8 bytes at `dst`.
     unsafe {
-        dst.cast::<i32>().write_unaligned((!(byte_len as i32)).to_le());
-        dst.add(4).cast::<i32>().write_unaligned((utf16_len as i32).to_le());
+        dst.cast::<[u8; 8]>().write(packed.to_le_bytes());
     }
 }
 
@@ -477,32 +475,16 @@ const unsafe fn write_utf8_header(dst: *mut u8, byte_len: usize, utf16_len: usiz
 /// `dst` must be writable for `8 + value.len()` non-overlapping bytes.
 #[cold]
 #[inline(never)]
-unsafe fn write_non_ascii_utf8_unchecked(dst: *mut u8, value: &str) -> *mut u8 {
+unsafe fn write_non_ascii(dst: *mut u8, value: &str) -> *mut u8 {
     let len = value.len();
     let utf16_length = utf16_len(value);
+
     // SAFETY: caller reserved `8 + len` bytes at `dst`.
     unsafe {
-        write_utf8_header(dst, len, utf16_length);
+        write_header(dst, len, utf16_length);
         let payload = dst.add(8);
         ptr::copy_nonoverlapping(value.as_ptr(), payload, len);
 
         payload.add(len)
     }
-}
-
-/// # Safety
-/// `dst` must be writable for `value.len() * 2` bytes.
-#[inline(always)]
-unsafe fn write_utf16_units(dst: *mut u8, value: &str) -> usize {
-    let mut units = 0_usize;
-
-    for unit in value.encode_utf16() {
-        // SAFETY: every UTF-8 byte produces at most one UTF-16 code unit.
-        unsafe {
-            dst.add(units * 2).cast::<u16>().write_unaligned(unit.to_le());
-        }
-        units += 1;
-    }
-
-    units
 }

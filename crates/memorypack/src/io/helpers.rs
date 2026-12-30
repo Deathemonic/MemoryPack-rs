@@ -1,4 +1,3 @@
-use std::alloc::{Layout, alloc, handle_alloc_error};
 use std::mem::ManuallyDrop;
 
 use super::reader::MemoryPackReader;
@@ -224,25 +223,4 @@ pub const unsafe fn skip_vt_tail(
     *ptr = unsafe { ptr.add(delta) };
 
     Ok(())
-}
-
-#[cold]
-#[inline(never)]
-pub fn oom(layout: Layout) -> ! { handle_alloc_error(layout) }
-
-/// # Safety
-/// `1 <= len <= isize::MAX as usize` must hold.
-#[inline(always)]
-pub unsafe fn alloc_nonempty_bytes(len: usize) -> *mut u8 {
-    // SAFETY: caller guarantees `1 <= len <= isize::MAX as usize`.
-    let layout = unsafe { Layout::from_size_align_unchecked(len, 1) };
-
-    // SAFETY: `len >= 1` ensures non-zero size layout.
-    let ptr = unsafe { alloc(layout) };
-
-    if ptr.is_null() {
-        oom(layout);
-    }
-
-    ptr
 }

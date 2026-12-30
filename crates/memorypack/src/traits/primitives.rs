@@ -44,7 +44,7 @@ macro_rules! unmanaged_deserialize_many {
 }
 
 macro_rules! nullable_value_serialize {
-    ($align:literal, $nullable_size:literal) => {
+    ($align:literal) => {
         #[inline(always)]
         fn serialize_nullable(
             value: Option<&Self>,
@@ -58,9 +58,10 @@ macro_rules! nullable_value_serialize {
 
         #[inline(always)]
         unsafe fn write_nullable_fixed_unchecked(value: Option<&Self>, dst: *mut u8) {
-            // SAFETY: caller reserved `NULLABLE_SIZE` bytes at `dst`.
+            // SAFETY: caller reserved `NULLABLE_SIZE` (`2 * $align`) bytes at
+            // `dst`.
             unsafe {
-                ptr::write_bytes(dst, 0, $nullable_size);
+                ptr::write_bytes(dst, 0, const { $align * 2 });
 
                 if let Some(inner) = value {
                     *dst = 1;
@@ -97,30 +98,27 @@ macro_rules! nullable_value_deserialize {
     };
 }
 
-macro_rules! impl_primitive_int_or_float {
-    (
-        $ty:ty,
-        $size:literal,
-        $nullable:literal,
-        $write_fn:ident,
-        $read_fn:ident,
-        $read_raw:expr,
-        $write_raw:expr
-    ) => {
+macro_rules! impl_primitive_num {
+    ($ty:ty, $size:literal, $write_fn:ident, $read_fn:ident) => {
         impl MemoryPackSerialize for $ty {
             const FIXED_SIZE: Option<usize> = Some($size);
             const IS_UNMANAGED_LE: bool = cfg!(target_endian = "little");
-            const NULLABLE_FIXED_SIZE: Option<usize> = Some($nullable);
+            const NULLABLE_FIXED_SIZE: Option<usize> = Some($size * 2);
             const NULLABLE_SUPPORTS_DIRECT_UTF8_WRITE: bool = true;
             const SUPPORTS_DIRECT_UTF8_WRITE: bool = true;
             const TRUSTED_FAST_PATH: Option<TrustedFastPath> = TRUSTED_FAST_PATH;
 
             unmanaged_serialize_many!();
 
-            nullable_value_serialize!($size, $nullable);
+            nullable_value_serialize!($size);
 
             #[inline(always)]
-            unsafe fn write_fixed_unchecked(&self, dst: *mut u8) { ($write_raw)(*self, dst); }
+            unsafe fn write_fixed_unchecked(&self, dst: *mut u8) {
+                // SAFETY: caller reserved `$size` bytes at `dst`.
+                unsafe {
+                    dst.cast::<[u8; $size]>().write(self.to_le_bytes());
+                }
+            }
 
             #[inline(always)]
             unsafe fn write_to_ptr_utf8(&self, dst: *mut u8) -> *mut u8 {
@@ -144,7 +142,7 @@ macro_rules! impl_primitive_int_or_float {
             const FIXED_SIZE: Option<usize> = Some($size);
             const IS_UNMANAGED_LE: bool = cfg!(target_endian = "little");
             const MIN_WIRE_SIZE: usize = $size;
-            const NULLABLE_FIXED_SIZE: Option<usize> = Some($nullable);
+            const NULLABLE_FIXED_SIZE: Option<usize> = Some($size * 2);
             const TRUSTED_FAST_PATH: Option<TrustedFastPath> = TRUSTED_FAST_PATH;
             const USES_OPTIONAL_STATE: bool = false;
 
@@ -154,7 +152,8 @@ macro_rules! impl_primitive_int_or_float {
 
             #[inline(always)]
             unsafe fn read_fixed_unchecked(src: *const u8) -> Result<Self, MemoryPackError> {
-                Ok(($read_raw)(src))
+                // SAFETY: caller provides `$size` readable bytes at `src`.
+                Ok(Self::from_le_bytes(unsafe { src.cast::<[u8; $size]>().read() }))
             }
 
             #[inline(always)]
@@ -173,7 +172,7 @@ impl MemoryPackSerialize for bool {
     const SUPPORTS_DIRECT_UTF8_WRITE: Self = true;
     const TRUSTED_FAST_PATH: Option<TrustedFastPath> = TRUSTED_FAST_PATH;
 
-    nullable_value_serialize!(1, 2);
+    nullable_value_serialize!(1);
 
     #[inline(always)]
     unsafe fn write_fixed_unchecked(&self, dst: *mut u8) {
@@ -234,222 +233,6 @@ impl<'de> MemoryPackDeserialize<'de> for bool {
     }
 }
 
-impl_primitive_int_or_float!(
-    i8,
-    1,
-    2,
-    write_i8,
-    read_i8,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 1 readable byte at `src`.
-        unsafe { *src as i8 }
-    },
-    |value: i8, dst: *mut u8| {
-        // SAFETY: caller guarantees 1 writable byte at `dst`.
-        unsafe {
-            *dst = value as u8;
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    u8,
-    1,
-    2,
-    write_u8,
-    read_u8,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 1 readable byte at `src`.
-        unsafe { *src }
-    },
-    |value: u8, dst: *mut u8| {
-        // SAFETY: caller guarantees 1 writable byte at `dst`.
-        unsafe {
-            *dst = value;
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    i16,
-    2,
-    4,
-    write_i16,
-    read_i16,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 2 readable bytes at `src`.
-        i16::from_le(unsafe { src.cast::<i16>().read_unaligned() })
-    },
-    |value: i16, dst: *mut u8| {
-        // SAFETY: caller guarantees 2 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<i16>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    u16,
-    2,
-    4,
-    write_u16,
-    read_u16,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 2 readable bytes at `src`.
-        u16::from_le(unsafe { src.cast::<u16>().read_unaligned() })
-    },
-    |value: u16, dst: *mut u8| {
-        // SAFETY: caller guarantees 2 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<u16>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    i32,
-    4,
-    8,
-    write_i32,
-    read_i32,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 4 readable bytes at `src`.
-        i32::from_le(unsafe { src.cast::<i32>().read_unaligned() })
-    },
-    |value: i32, dst: *mut u8| {
-        // SAFETY: caller guarantees 4 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<i32>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    u32,
-    4,
-    8,
-    write_u32,
-    read_u32,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 4 readable bytes at `src`.
-        u32::from_le(unsafe { src.cast::<u32>().read_unaligned() })
-    },
-    |value: u32, dst: *mut u8| {
-        // SAFETY: caller guarantees 4 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<u32>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    i64,
-    8,
-    16,
-    write_i64,
-    read_i64,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 8 readable bytes at `src`.
-        i64::from_le(unsafe { src.cast::<i64>().read_unaligned() })
-    },
-    |value: i64, dst: *mut u8| {
-        // SAFETY: caller guarantees 8 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<i64>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    u64,
-    8,
-    16,
-    write_u64,
-    read_u64,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 8 readable bytes at `src`.
-        u64::from_le(unsafe { src.cast::<u64>().read_unaligned() })
-    },
-    |value: u64, dst: *mut u8| {
-        // SAFETY: caller guarantees 8 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<u64>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    f32,
-    4,
-    8,
-    write_f32,
-    read_f32,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 4 readable bytes at `src`.
-        f32::from_bits(u32::from_le(unsafe { src.cast::<u32>().read_unaligned() }))
-    },
-    |value: f32, dst: *mut u8| {
-        // SAFETY: caller guarantees 4 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<u32>().write_unaligned(value.to_bits().to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    f64,
-    8,
-    16,
-    write_f64,
-    read_f64,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 8 readable bytes at `src`.
-        f64::from_bits(u64::from_le(unsafe { src.cast::<u64>().read_unaligned() }))
-    },
-    |value: f64, dst: *mut u8| {
-        // SAFETY: caller guarantees 8 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<u64>().write_unaligned(value.to_bits().to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    i128,
-    16,
-    32,
-    write_i128,
-    read_i128,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 16 readable bytes at `src`.
-        i128::from_le(unsafe { src.cast::<i128>().read_unaligned() })
-    },
-    |value: i128, dst: *mut u8| {
-        // SAFETY: caller guarantees 16 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<i128>().write_unaligned(value.to_le());
-        }
-    }
-);
-
-impl_primitive_int_or_float!(
-    u128,
-    16,
-    32,
-    write_u128,
-    read_u128,
-    |src: *const u8| {
-        // SAFETY: caller guarantees 16 readable bytes at `src`.
-        u128::from_le(unsafe { src.cast::<u128>().read_unaligned() })
-    },
-    |value: u128, dst: *mut u8| {
-        // SAFETY: caller guarantees 16 writable bytes at `dst`.
-        unsafe {
-            dst.cast::<u128>().write_unaligned(value.to_le());
-        }
-    }
-);
-
 impl MemoryPackSerialize for char {
     #[inline]
     fn serialize_nullable(
@@ -483,13 +266,9 @@ impl<'de> MemoryPackDeserialize<'de> for char {
     #[inline(always)]
     unsafe fn read_fixed_unchecked(src: *const u8) -> Result<Self, MemoryPackError> {
         // SAFETY: caller provides 2 readable bytes at `src`.
-        let code_unit = u16::from_le(unsafe { src.cast::<u16>().read_unaligned() });
+        let code_unit = u16::from_le_bytes(unsafe { src.cast::<[u8; 2]>().read() });
 
-        if !(0xd800..=0xdfff).contains(&code_unit) {
-            return Self::from_u32(u32::from(code_unit)).ok_or(MemoryPackError::InvalidCodePoint);
-        }
-
-        Err(MemoryPackError::SurrogateCodeUnit)
+        Self::from_u32(u32::from(code_unit)).ok_or(MemoryPackError::SurrogateCodeUnit)
     }
 
     #[inline(always)]
@@ -497,3 +276,16 @@ impl<'de> MemoryPackDeserialize<'de> for char {
         reader.read_char()
     }
 }
+
+impl_primitive_num!(i8, 1, write_i8, read_i8);
+impl_primitive_num!(u8, 1, write_u8, read_u8);
+impl_primitive_num!(i16, 2, write_i16, read_i16);
+impl_primitive_num!(u16, 2, write_u16, read_u16);
+impl_primitive_num!(i32, 4, write_i32, read_i32);
+impl_primitive_num!(u32, 4, write_u32, read_u32);
+impl_primitive_num!(i64, 8, write_i64, read_i64);
+impl_primitive_num!(u64, 8, write_u64, read_u64);
+impl_primitive_num!(f32, 4, write_f32, read_f32);
+impl_primitive_num!(f64, 8, write_f64, read_f64);
+impl_primitive_num!(i128, 16, write_i128, read_i128);
+impl_primitive_num!(u128, 16, write_u128, read_u128);

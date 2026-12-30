@@ -2,6 +2,7 @@ mod collections;
 mod deserialization;
 mod fixed_size;
 mod formatter;
+mod generics;
 mod maps;
 mod multidim;
 mod options;

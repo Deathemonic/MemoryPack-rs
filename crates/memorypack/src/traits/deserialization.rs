@@ -1,8 +1,8 @@
 use std::mem::ManuallyDrop;
 
 use crate::error::MemoryPackError;
-use crate::io::helpers::{TrustedFastPath, de_fixed_size};
-use crate::reader::{MemoryPackReader, err_eof};
+use crate::io::helpers::{self, TrustedFastPath};
+use crate::reader::MemoryPackReader;
 use crate::serialization::format::NULL_OBJECT_HEADER;
 
 struct SetLenOnDrop<'a, T> {
@@ -46,7 +46,7 @@ pub trait MemoryPackDeserialize<'de>: Sized {
         _end: *const u8
     ) -> Result<Self, MemoryPackError> {
         debug_assert!(false, "read_string_cursor called when IS_UTF8_STRING_DESER is false");
-        Err(err_eof())
+        Err(helpers::err_eof())
     }
 
     #[doc(hidden)]
@@ -58,19 +58,22 @@ pub trait MemoryPackDeserialize<'de>: Sized {
         let start = reader.as_ptr();
         let value = Self::deserialize(reader)?;
         let consumed = (reader.as_ptr() as usize).wrapping_sub(start as usize);
+
         if consumed != expected_len {
             reader.finish_version_tolerant_field(expected_len, consumed)?;
         }
+
         Ok(value)
     }
 
     #[doc(hidden)]
     #[inline(always)]
     fn deserialize_slice(data: &'de [u8]) -> Result<Self, MemoryPackError> {
-        if let Some(size) = de_fixed_size::<Self>() {
+        if let Some(size) = helpers::de_fixed_size::<Self>() {
             if data.len() < size {
-                return Err(err_eof());
+                return Err(helpers::err_eof());
             }
+
             // SAFETY: `data.len() >= size`.
             return unsafe { Self::read_fixed_unchecked(data.as_ptr()) };
         }
@@ -90,7 +93,7 @@ pub trait MemoryPackDeserialize<'de>: Sized {
     #[inline(always)]
     unsafe fn read_fixed_unchecked(_src: *const u8) -> Result<Self, MemoryPackError> {
         debug_assert!(false, "read_fixed_unchecked called when FIXED_SIZE is None");
-        Err(err_eof())
+        Err(helpers::err_eof())
     }
 
     /// # Safety
@@ -105,7 +108,7 @@ pub trait MemoryPackDeserialize<'de>: Sized {
             false,
             "read_nullable_fixed_unchecked called when NULLABLE_FIXED_SIZE is None"
         );
-        Err(err_eof())
+        Err(helpers::err_eof())
     }
 
     #[doc(hidden)]
@@ -128,9 +131,10 @@ pub trait MemoryPackDeserialize<'de>: Sized {
         reader: &mut MemoryPackReader<'de>,
         count: usize
     ) -> Result<Vec<Self>, MemoryPackError> {
-        if let Some(elem_size) = de_fixed_size::<Self>() {
+        if let Some(elem_size) = helpers::de_fixed_size::<Self>() {
             return deserialize_many_fixed(reader, count, elem_size);
         }
+
         deserialize_many_dynamic(reader, count)
     }
 }
@@ -155,33 +159,30 @@ fn deserialize_many_fixed<'de, T: MemoryPackDeserialize<'de>>(
     elem_size: usize
 ) -> Result<Vec<T>, MemoryPackError> {
     if elem_size == 0 {
-        return deserialize_many_zst_fixed(reader.as_ptr(), count);
+        return read_fixed_zst(reader.as_ptr(), count);
     }
 
-    let byte_count = count.checked_mul(elem_size).ok_or_else(err_eof)?;
-    let src = reader.read_ptr(byte_count)?;
-    // SAFETY: `src` has `count * elem_size` readable bytes.
-    unsafe { read_fixed_vec(src, count, elem_size) }
+    let byte_count = count.checked_mul(elem_size).ok_or_else(helpers::err_eof)?;
+    let bytes = reader.read_bytes(byte_count)?;
+
+    read_fixed_vec(bytes, count, elem_size)
 }
 
 #[inline(always)]
-unsafe fn read_fixed_vec<'de, T: MemoryPackDeserialize<'de>>(
-    mut src: *const u8,
+fn read_fixed_vec<'de, T: MemoryPackDeserialize<'de>>(
+    bytes: &[u8],
     count: usize,
     elem_size: usize
 ) -> Result<Vec<T>, MemoryPackError> {
     let mut values = Vec::<T>::with_capacity(count);
     let mut guard = SetLenOnDrop { vec: &mut values, len: 0 };
-    let dst = guard.vec.as_mut_ptr();
 
-    for index in 0..count {
-        // SAFETY: `src` has `elem_size` bytes; `index < count` within capacity.
-        unsafe {
-            dst.add(index).write(T::read_fixed_unchecked(src)?);
-            src = src.add(elem_size);
-        }
-
-        guard.len = index + 1;
+    for (slot, chunk) in
+        guard.vec.spare_capacity_mut()[..count].iter_mut().zip(bytes.chunks_exact(elem_size))
+    {
+        // SAFETY: `chunk.len() == elem_size`.
+        slot.write(unsafe { T::read_fixed_unchecked(chunk.as_ptr())? });
+        guard.len += 1;
     }
 
     drop(guard);
@@ -190,7 +191,7 @@ unsafe fn read_fixed_vec<'de, T: MemoryPackDeserialize<'de>>(
 }
 
 #[inline(always)]
-fn deserialize_many_zst_fixed<'de, T: MemoryPackDeserialize<'de>>(
+fn read_fixed_zst<'de, T: MemoryPackDeserialize<'de>>(
     src: *const u8,
     count: usize
 ) -> Result<Vec<T>, MemoryPackError> {
@@ -210,13 +211,13 @@ fn deserialize_many_dynamic<'de, T: MemoryPackDeserialize<'de>>(
     count: usize
 ) -> Result<Vec<T>, MemoryPackError> {
     if T::MIN_WIRE_SIZE == 0 {
-        return deserialize_many_zst(reader, count);
+        return read_dynamic_zst(reader, count);
     }
 
-    let min_bytes = count.checked_mul(T::MIN_WIRE_SIZE).ok_or_else(err_eof)?;
+    let min_bytes = count.checked_mul(T::MIN_WIRE_SIZE).ok_or_else(helpers::err_eof)?;
 
     if reader.remaining() < min_bytes {
-        return Err(err_eof());
+        return Err(helpers::err_eof());
     }
 
     read_dynamic_vec(reader, count)
@@ -229,16 +230,10 @@ fn read_dynamic_vec<'de, T: MemoryPackDeserialize<'de>>(
 ) -> Result<Vec<T>, MemoryPackError> {
     let mut values = Vec::<T>::with_capacity(count);
     let mut guard = SetLenOnDrop { vec: &mut values, len: 0 };
-    let dst = guard.vec.as_mut_ptr();
 
-    for index in 0..count {
-        let item = T::deserialize(reader)?;
-
-        // SAFETY: `index < count` within allocated capacity.
-        unsafe {
-            dst.add(index).write(item);
-        }
-        guard.len = index + 1;
+    for slot in &mut guard.vec.spare_capacity_mut()[..count] {
+        slot.write(T::deserialize(reader)?);
+        guard.len += 1;
     }
 
     drop(guard);
@@ -247,7 +242,7 @@ fn read_dynamic_vec<'de, T: MemoryPackDeserialize<'de>>(
 }
 
 #[inline(always)]
-fn deserialize_many_zst<'de, T: MemoryPackDeserialize<'de>>(
+fn read_dynamic_zst<'de, T: MemoryPackDeserialize<'de>>(
     reader: &mut MemoryPackReader<'de>,
     count: usize
 ) -> Result<Vec<T>, MemoryPackError> {

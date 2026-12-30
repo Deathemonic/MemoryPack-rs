@@ -1,5 +1,5 @@
 use crate::error::MemoryPackError;
-use crate::io::helpers::{TrustedFastPath, ser_fixed_size, ser_nullable_fixed_size};
+use crate::io::helpers::{self, TrustedFastPath};
 use crate::serialization::format::NULL_OBJECT_HEADER;
 use crate::writer::MemoryPackWriter;
 
@@ -73,15 +73,16 @@ pub trait MemoryPackSerialize {
     where
         Self: Sized
     {
-        if let Some(size) = ser_nullable_fixed_size::<Self>() {
+        if let Some(size) = helpers::ser_nullable_fixed_size::<Self>() {
             // SAFETY: caller reserved at least `size` bytes at `dst`.
             unsafe {
                 Self::write_nullable_fixed_unchecked(value, dst);
                 return dst.add(size);
             }
         }
+
         // SAFETY: caller reserved `nullable_size_hint(value)` bytes at `dst`.
-        unsafe { write_nullable_var_utf8(value, dst) }
+        unsafe { write_nullable_var(value, dst) }
     }
 
     #[doc(hidden)]
@@ -114,7 +115,7 @@ pub trait MemoryPackSerialize {
     where
         Self: Sized
     {
-        if let Some(elem_size) = ser_fixed_size::<Self>() {
+        if let Some(elem_size) = helpers::ser_fixed_size::<Self>() {
             serialize_fixed_slice(values, elem_size, writer);
             return Ok(());
         }
@@ -135,7 +136,7 @@ pub trait MemoryPackSerialize {
     where
         Self: Sized
     {
-        if let Some(elem_size) = ser_fixed_size::<Self>() {
+        if let Some(elem_size) = helpers::ser_fixed_size::<Self>() {
             serialize_fixed_slice_with_header(values, elem_size, writer);
             return Ok(());
         }
@@ -148,81 +149,42 @@ pub trait MemoryPackSerialize {
     fn serialized_size_hint(&self) -> usize { 0 }
 }
 
-impl<T: MemoryPackSerialize> MemoryPackSerialize for &T {
-    const FIXED_SIZE: Option<usize> = T::FIXED_SIZE;
-    const HAS_FAST_SIZE_HINT: bool = T::HAS_FAST_SIZE_HINT;
-    const IS_UNMANAGED_LE: bool = false;
-    const IS_UTF8_STRING: bool = T::IS_UTF8_STRING;
-    const NULLABLE_FIXED_SIZE: Option<usize> = T::NULLABLE_FIXED_SIZE;
-    const NULLABLE_SUPPORTS_DIRECT_UTF8_WRITE: bool = T::NULLABLE_SUPPORTS_DIRECT_UTF8_WRITE;
-    const NULLABLE_USES_COLLECTION_HEADER: bool = T::NULLABLE_USES_COLLECTION_HEADER;
-    const SUPPORTS_DIRECT_UTF8_WRITE: bool = T::SUPPORTS_DIRECT_UTF8_WRITE;
-    const TRUSTED_FAST_PATH: Option<TrustedFastPath> = T::TRUSTED_FAST_PATH;
-
-    #[inline(always)]
-    unsafe fn write_fixed_unchecked(&self, dst: *mut u8) {
-        // SAFETY: caller upholds `T::write_fixed_unchecked` invariants.
-        unsafe {
-            T::write_fixed_unchecked(self, dst);
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn write_nullable_fixed_unchecked(value: Option<&Self>, dst: *mut u8) {
-        // SAFETY: caller upholds `T::write_nullable_fixed_unchecked`
-        // invariants.
-        unsafe {
-            T::write_nullable_fixed_unchecked(value.copied(), dst);
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn write_to_ptr_utf8(&self, dst: *mut u8) -> *mut u8 {
-        // SAFETY: caller upholds `T::write_to_ptr_utf8` invariants.
-        unsafe { T::write_to_ptr_utf8(self, dst) }
-    }
-
-    #[inline(always)]
-    fn serialize(&self, writer: &mut MemoryPackWriter) -> Result<(), MemoryPackError> {
-        T::serialize(self, writer)
-    }
-
-    #[inline]
-    fn serialize_nullable(
-        value: Option<&Self>,
-        writer: &mut MemoryPackWriter
-    ) -> Result<(), MemoryPackError> {
-        T::serialize_nullable(value.copied(), writer)
-    }
-
-    #[inline]
-    fn nullable_size_hint(value: Option<&Self>) -> usize { T::nullable_size_hint(value.copied()) }
-
-    #[inline]
-    fn serialized_size_hint(&self) -> usize { T::serialized_size_hint(self) }
-}
-
+/// # Safety
+/// `dst` must be writable for `nullable_size_hint(value)` bytes.
 #[inline(always)]
-unsafe fn write_nullable_var_utf8<T: MemoryPackSerialize>(
-    value: Option<&T>,
-    dst: *mut u8
-) -> *mut u8 {
+unsafe fn write_nullable_var<T: MemoryPackSerialize>(value: Option<&T>, dst: *mut u8) -> *mut u8 {
     if let Some(inner) = value {
-        // SAFETY: caller reserved `inner.serialized_size_hint()` bytes at
-        // `dst`.
+        // SAFETY: caller reserved `inner.serialized_size_hint()` bytes.
         return unsafe { inner.write_to_ptr_utf8(dst) };
     }
 
     // SAFETY: caller reserved at least 1 byte (or 4 for string/collection).
     unsafe {
         if T::IS_UTF8_STRING || T::NULLABLE_USES_COLLECTION_HEADER {
-            dst.cast::<i32>().write_unaligned((-1_i32).to_le());
+            dst.cast::<[u8; 4]>().write((-1_i32).to_le_bytes());
             return dst.add(4);
         }
 
         *dst = NULL_OBJECT_HEADER;
 
         dst.add(1)
+    }
+}
+
+/// # Safety
+/// `dst` must be writable for `values.len() * elem_size` bytes.
+#[inline(always)]
+unsafe fn write_fixed_slice<T: MemoryPackSerialize>(
+    values: &[T],
+    elem_size: usize,
+    mut dst: *mut u8
+) {
+    for value in values {
+        // SAFETY: caller reserved `values.len() * elem_size` bytes at `dst`.
+        unsafe {
+            value.write_fixed_unchecked(dst);
+            dst = dst.add(elem_size);
+        }
     }
 }
 
@@ -233,19 +195,11 @@ fn serialize_fixed_slice<T: MemoryPackSerialize>(
     writer: &mut MemoryPackWriter
 ) {
     let total = values.len() * elem_size;
-    let mut cur = writer.reserve_uninit(total);
+    let dst = writer.reserve_uninit(total);
 
-    for value in values {
-        // SAFETY: `total` bytes reserved; `cur` advances `elem_size` per
-        // element.
-        unsafe {
-            value.write_fixed_unchecked(cur);
-            cur = cur.add(elem_size);
-        }
-    }
-
-    // SAFETY: `total` bytes initialized.
+    // SAFETY: `total` bytes reserved at `dst`.
     unsafe {
+        write_fixed_slice(values, elem_size, dst);
         writer.advance_len(total);
     }
 }
@@ -261,13 +215,8 @@ fn serialize_fixed_slice_with_header<T: MemoryPackSerialize>(
 
     // SAFETY: `total` bytes reserved at `dst`.
     unsafe {
-        dst.cast::<i32>().write_unaligned((values.len() as i32).to_le());
-        let mut cur = dst.add(4);
-        for value in values {
-            value.write_fixed_unchecked(cur);
-            cur = cur.add(elem_size);
-        }
-
+        dst.cast::<[u8; 4]>().write((values.len() as i32).to_le_bytes());
+        write_fixed_slice(values, elem_size, dst.add(4));
         writer.advance_len(total);
     }
 }
