@@ -230,4 +230,28 @@ public class MemoryPackBenchmarks
     {
         return MemoryPackSerializer.Deserialize<IUnionSample>(unionBytes)!;
     }
+
+    [Benchmark]
+    public byte[] SerializeComplexDict()
+    {
+        return MemoryPackSerializer.Serialize(complexData);
+    }
+
+    [Benchmark]
+    public ComplexData DeserializeComplexDict()
+    {
+        return MemoryPackSerializer.Deserialize<ComplexData>(complexBytes)!;
+    }
+
+    [Benchmark]
+    public byte[] SerializeComplexNoStringDict()
+    {
+        return MemoryPackSerializer.Serialize(complexDataNoString);
+    }
+
+    [Benchmark]
+    public ComplexDataNoString DeserializeComplexNoStringDict()
+    {
+        return MemoryPackSerializer.Deserialize<ComplexDataNoString>(complexNoStringBytes)!;
+    }
 }
