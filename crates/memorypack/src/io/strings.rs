@@ -108,6 +108,11 @@ pub fn decode_units(units: &[[u8; 2]]) -> impl Iterator<Item = Result<char, Memo
         .map(|c| c.map_err(|_| err_invalid_utf8()))
 }
 
+#[inline(always)]
+pub fn decode_utf8(bytes: &[u8]) -> Result<String, MemoryPackError> {
+    if bytes.len() <= 16 { decode_short(bytes) } else { decode_long(bytes) }
+}
+
 /// # Safety
 /// `*ptr..end` must bound a single live, readable byte slice valid for `'a`.
 #[inline(always)]
@@ -134,11 +139,6 @@ unsafe fn take_utf8_payload<'a>(
     *ptr = unsafe { ptr.add(UTF8_STRING_HEADER_SIZE + payload.len()) };
 
     Ok(Some(payload))
-}
-
-#[inline(always)]
-fn decode_utf8(bytes: &[u8]) -> Result<String, MemoryPackError> {
-    if bytes.len() <= 16 { decode_short(bytes) } else { decode_long(bytes) }
 }
 
 #[inline(always)]

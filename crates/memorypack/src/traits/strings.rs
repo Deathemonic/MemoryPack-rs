@@ -1,15 +1,9 @@
 use std::borrow::Cow;
-use std::slice;
 
 use crate::error::MemoryPackError;
-use crate::io::ascii::validate_utf8_fast_nonempty;
-use crate::io::helpers::{TRUSTED_FAST_PATH, TrustedFastPath};
-use crate::reader::{
-    MemoryPackReader,
-    deserialize_vt_slot_slow,
-    read_string_from_cursor,
-    read_utf8_owned_unchecked
-};
+use crate::io::helpers::{self, TRUSTED_FAST_PATH, TrustedFastPath};
+use crate::io::{ascii, strings};
+use crate::reader::MemoryPackReader;
 use crate::serialization::format::{COLLECTION_HEADER_SIZE, UTF8_STRING_HEADER_SIZE};
 use crate::traits::{MemoryPackDeserialize, MemoryPackSerialize};
 use crate::writer::MemoryPackWriter;
@@ -32,9 +26,7 @@ impl MemoryPackSerialize for String {
     }
 
     #[inline(always)]
-    fn serialized_size_hint(&self) -> usize {
-        if self.is_empty() { COLLECTION_HEADER_SIZE } else { UTF8_STRING_HEADER_SIZE + self.len() }
-    }
+    fn serialized_size_hint(&self) -> usize { utf8_size_hint(self) }
 
     #[inline]
     fn serialize_nullable(
@@ -62,7 +54,7 @@ impl<'de> MemoryPackDeserialize<'de> for String {
         end: *const u8
     ) -> Result<Self, MemoryPackError> {
         // SAFETY: caller upholds `*ptr <= end`.
-        unsafe { read_string_from_cursor(ptr, end) }
+        unsafe { strings::read_string_from_cursor(ptr, end) }
     }
 
     #[inline(always)]
@@ -70,22 +62,11 @@ impl<'de> MemoryPackDeserialize<'de> for String {
         reader: &mut MemoryPackReader<'de>,
         expected_len: usize
     ) -> Result<Self, MemoryPackError> {
-        if expected_len >= 9 && reader.remaining_len() >= expected_len {
-            let byte_len = expected_len - 8;
-            // SAFETY: `reader.remaining_len() >= expected_len >= 9`.
-            let marker = i32::from_le(unsafe { reader.as_ptr().cast::<i32>().read_unaligned() });
-
-            if marker == !(byte_len as i32) {
-                // SAFETY: `reader.remaining_len() >= expected_len == 8 +
-                // byte_len`.
-                let src = unsafe { reader.read_ptr_unchecked(expected_len).add(8) };
-
-                // SAFETY: `1 <= byte_len` and `src..src + byte_len` is
-                // readable.
-                return unsafe { read_utf8_owned_unchecked(src, byte_len) };
-            }
+        if let Some(payload) = take_vt_utf8_slot(reader, expected_len) {
+            return strings::decode_utf8(payload);
         }
-        deserialize_vt_slot_slow::<Self>(reader, expected_len)
+
+        helpers::deserialize_vt_slot_slow::<Self>(reader, expected_len)
     }
 
     #[inline(always)]
@@ -119,9 +100,7 @@ impl MemoryPackSerialize for &str {
     }
 
     #[inline(always)]
-    fn serialized_size_hint(&self) -> usize {
-        if self.is_empty() { COLLECTION_HEADER_SIZE } else { UTF8_STRING_HEADER_SIZE + self.len() }
-    }
+    fn serialized_size_hint(&self) -> usize { utf8_size_hint(self) }
 
     #[inline]
     fn serialize_nullable(
@@ -146,24 +125,11 @@ impl<'de: 'value, 'value> MemoryPackDeserialize<'de> for &'value str {
         reader: &mut MemoryPackReader<'de>,
         expected_len: usize
     ) -> Result<Self, MemoryPackError> {
-        if expected_len >= 9 && reader.remaining_len() >= expected_len {
-            let byte_len = expected_len - 8;
-            // SAFETY: `reader.remaining_len() >= expected_len >= 9`.
-            let marker = i32::from_le(unsafe { reader.as_ptr().cast::<i32>().read_unaligned() });
-
-            if marker == !(byte_len as i32) {
-                // SAFETY: `reader.remaining_len() >= expected_len == 8 +
-                // byte_len`.
-                let src = unsafe { reader.read_ptr_unchecked(expected_len).add(8) };
-
-                // SAFETY: `src..src + byte_len` stays within `'de` (`'de:
-                // 'value`).
-                return validate_utf8_fast_nonempty(unsafe {
-                    slice::from_raw_parts(src, byte_len)
-                });
-            }
+        if let Some(payload) = take_vt_utf8_slot(reader, expected_len) {
+            return ascii::validate_utf8_fast_nonempty(payload);
         }
-        deserialize_vt_slot_slow::<Self>(reader, expected_len)
+
+        helpers::deserialize_vt_slot_slow::<Self>(reader, expected_len)
     }
 
     #[inline(always)]
@@ -190,13 +156,13 @@ impl MemoryPackSerialize for Cow<'_, str> {
         unsafe { MemoryPackWriter::write_utf8_string_unchecked(dst, self) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn serialize(&self, writer: &mut MemoryPackWriter) -> Result<(), MemoryPackError> {
         writer.write_string(self)
     }
 
     #[inline]
-    fn serialized_size_hint(&self) -> usize { self.as_ref().serialized_size_hint() }
+    fn serialized_size_hint(&self) -> usize { utf8_size_hint(self) }
 }
 
 impl<'de> MemoryPackDeserialize<'de> for Cow<'_, str> {
@@ -207,4 +173,27 @@ impl<'de> MemoryPackDeserialize<'de> for Cow<'_, str> {
     fn deserialize(reader: &mut MemoryPackReader<'de>) -> Result<Self, MemoryPackError> {
         Ok(Cow::Owned(reader.read_string()?))
     }
+}
+
+#[inline(always)]
+const fn utf8_size_hint(value: &str) -> usize {
+    if value.is_empty() { COLLECTION_HEADER_SIZE } else { UTF8_STRING_HEADER_SIZE + value.len() }
+}
+
+#[inline(always)]
+fn take_vt_utf8_slot<'de>(
+    reader: &mut MemoryPackReader<'de>,
+    expected_len: usize
+) -> Option<&'de [u8]> {
+    if expected_len <= UTF8_STRING_HEADER_SIZE || reader.remaining() < expected_len {
+        return None;
+    }
+
+    let byte_len = expected_len - UTF8_STRING_HEADER_SIZE;
+
+    if reader.peek_i32_le() != Some(!(byte_len as i32)) {
+        return None;
+    }
+
+    reader.read_bytes(expected_len).ok().map(|slot| &slot[UTF8_STRING_HEADER_SIZE..])
 }
