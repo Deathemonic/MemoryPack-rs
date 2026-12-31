@@ -131,6 +131,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -718,7 +724,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memorypack"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "ahash",
  "bumpalo",
@@ -738,11 +744,12 @@ dependencies = [
  "thiserror",
  "url",
  "uuid",
+ "wide",
 ]
 
 [[package]]
 name = "memorypack-benchmark"
-version = "0.0.1"
+version = "2.3.0"
 dependencies = [
  "bumpalo",
  "codspeed-divan-compat",
@@ -752,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "memorypack-derive"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -761,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "memorypack-test"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "glam",
  "half",
@@ -1461,6 +1468,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

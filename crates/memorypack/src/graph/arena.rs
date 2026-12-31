@@ -1,5 +1,6 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::MemoryPackError;
@@ -16,6 +17,11 @@ pub struct GraphArena {
     id: usize,
     nodes: Vec<NodeSlot>,
     references: HashMap<u32, usize>
+}
+
+pub struct WriterGraphContext {
+    pub arena: Rc<GraphArena>,
+    pub references: HashMap<ReferenceKey, u32>
 }
 
 struct NodeSlot {
@@ -114,6 +120,7 @@ impl GraphArena {
             arena: self.id,
             index: self.nodes.len()
         };
+
         self.nodes.push(NodeSlot {
             node_type: TypeId::of::<T>(),
             value: None
@@ -128,5 +135,14 @@ impl GraphArena {
         }
 
         Ok(())
+    }
+}
+
+impl WriterGraphContext {
+    pub fn new(arena: Rc<GraphArena>) -> Self {
+        Self {
+            arena,
+            references: HashMap::new()
+        }
     }
 }

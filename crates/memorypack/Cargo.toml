@@ -36,24 +36,25 @@ mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 bumpalo = { workspace = true, optional = true }
-memorypack-derive = { workspace = true, optional = true }
+memorypack-derive = { version = "2.0.0", path = "../memorypack-derive", optional = true }
 
-ahash = { workspace = true, features = ["compile-time-rng"], optional = true }
+ahash = { version = "0.8", features = ["compile-time-rng"], optional = true }
 jiff = { workspace = true, optional = true }
-mimalloc = { workspace = true, optional = true }
+mimalloc = { version = "0.1", optional = true }
 glam = { workspace = true, optional = true, features = ["serde", "fast-math"] }
 half = { workspace = true, optional = true, features = ["serde"] }
-hashbrown = { workspace = true, features = ["serde"], optional = true }
+hashbrown = { version = "0.17", features = ["serde"], optional = true }
 num-bigint = { workspace = true, optional = true, features = ["serde"] }
 num-complex = { workspace = true, optional = true, features = ["serde"] }
 rust_decimal = { workspace = true, optional = true, features = ["serde"] }
-rustc-hash = { workspace = true, optional = true }
-serde = { workspace = true, features = ["derive"], optional = true }
-simd-utf16-len = { workspace = true }
-simdutf8 = { workspace = true }
-thiserror = { workspace = true }
+rustc-hash = { version = "2.1", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+simd-utf16-len = "0.4"
+simdutf8 = "0.1.5"
+thiserror = "2.0"
 url = { workspace = true, optional = true, features = ["serde"] }
 uuid = { workspace = true, optional = true, features = ["serde"] }
+wide = "1.8"
 
 [lints]
 workspace = true

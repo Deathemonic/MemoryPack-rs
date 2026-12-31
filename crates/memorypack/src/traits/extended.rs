@@ -41,15 +41,13 @@ impl<'de> MemoryPackDeserialize<'de> for rust_decimal::Decimal {
     #[inline(always)]
     fn deserialize(reader: &mut MemoryPackReader<'de>) -> Result<Self, MemoryPackError> {
         let flags = reader.read_u32()?;
-        let hi = reader.read_u32()?;
-        let lo64 = reader.read_u64()?;
+        let hi = i128::from(reader.read_u32()?);
+        let magnitude = (hi << 64) | i128::from(reader.read_u64()?);
+        let mantissa = if flags & 0x8000_0000 == 0 { magnitude } else { -magnitude };
+        let scale = (flags >> 16) & 0xff;
 
-        let negative = (flags & 0x8000_0000) != 0;
-        let scale = (flags >> 16) & 0xFF;
-        let lo = lo64 as u32;
-        let mid = (lo64 >> 32) as u32;
-
-        Ok(Self::from_parts(lo, mid, hi, negative, scale))
+        Self::try_from_i128_with_scale(mantissa, scale)
+            .map_err(|_| MemoryPackError::DeserializationError("Invalid decimal scale".into()))
     }
 }
 

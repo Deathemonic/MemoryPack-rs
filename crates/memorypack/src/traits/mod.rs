@@ -2,6 +2,8 @@ mod collections;
 mod deserialization;
 mod fixed_size;
 mod formatter;
+mod generics;
+mod maps;
 mod multidim;
 mod options;
 mod primitives;
@@ -10,7 +12,6 @@ mod smart_ptrs;
 mod special;
 mod strings;
 mod tuples;
-mod unmanaged;
 
 #[cfg(any(feature = "uuid", feature = "rust_decimal", feature = "half", feature = "num-bigint"))]
 mod extended;
@@ -27,4 +28,3 @@ pub use formatter::MemoryPackFormatter;
 pub use multidim::MultiDimArray;
 pub use serialization::MemoryPackSerialize;
 pub use special::{Lazy, Stack, Tuple, TupleElements};
-pub(crate) use unmanaged::MemoryPackUnmanaged;

@@ -97,9 +97,7 @@ fn create_complex_data() -> ComplexData {
         id: 100,
         name: "Complex Test".to_string(),
         numbers: (1..=100).collect(),
-        properties: (1..=50)
-            .map(|i| (format!("key{i}"), format!("value{i}")))
-            .collect(),
+        properties: (1..=50).map(|i| (format!("key{i}"), format!("value{i}"))).collect(),
         nested: Some(SimpleData {
             id: 1,
             name: "Nested".to_string(),
